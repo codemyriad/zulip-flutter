@@ -2368,8 +2368,8 @@ class UpdateMachine {
 
     void stopAndThrowIfNoAccount() {
       final account = globalStore.getAccount(accountId);
-      if (account == null) {
-        assert(debugLog('Account logged out during UpdateMachine.load'));
+      if (globalStore._disposed || account == null) {
+        assert(debugLog('Account logged out or GlobalStore disposed during UpdateMachine.load'));
         connection.close();
         throw AccountNotFoundException();
       }

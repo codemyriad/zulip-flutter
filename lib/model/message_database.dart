@@ -1009,6 +1009,19 @@ class MessageDatabase extends _$MessageDatabase {
     return row != null;
   }
 
+  /// Return channel IDs that have at least one background-prefetched
+  /// (`epoch == 0`) row for [accountId] with `id > messageId`.
+  Future<Set<int>> queryPrefetchedChannelIdsAboveInTxn(int accountId, int messageId) async {
+    final rows = await customSelect(
+      'SELECT DISTINCT channel_id FROM stored_messages '
+      'WHERE account_id = ? AND epoch = 0 AND id > ? AND channel_id IS NOT NULL',
+      variables: [Variable.withInt(accountId), Variable.withInt(messageId)],
+    ).get();
+    return {
+      for (final row in rows) row.read<int>('channel_id'),
+    };
+  }
+
   /// Count up to [limit] stored messages in scope within `[lo, beforeId)`.
   Future<int> countStoredBeforeInScope(
     int accountId, {

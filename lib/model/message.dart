@@ -535,6 +535,7 @@ class MessageStoreImpl extends HasChannelStore
       intervalsByKey: const {},
     );
     _channelsWithData.clear();
+    _unconfirmedPrefetchedChannels.clear();
     _channelHistoryPublic.clear();
     _locationUnknown.clear();
     for (final view in _messageListViews) {
@@ -1091,9 +1092,11 @@ class MessageStoreImpl extends HasChannelStore
           matches: (m) => switch (m) {
             StreamMessage() => () {
               final channel = streams[m.streamId];
-              return channel != null
-                && selfHasContentAccess(channel)
-                && isTopicVisible(m.streamId, m.topic);
+              if (channel != null) {
+                return selfHasContentAccess(channel)
+                  && isTopicVisible(m.streamId, m.topic);
+              }
+              return hasMessageChannelAccess(m.streamId);
             }(),
             DmMessage() => !shouldMuteDmConversation(
               DmNarrow.ofMessage(m, selfUserId: selfUserId),
@@ -1114,10 +1117,7 @@ class MessageStoreImpl extends HasChannelStore
           matches: (m) {
             if (!m.flags.any((f) => f.isMentionFlag)) return false;
             return switch (m) {
-              StreamMessage() => () {
-                final channel = streams[m.streamId];
-                return channel != null && selfHasContentAccess(channel);
-              }(),
+              StreamMessage() => hasMessageChannelAccess(m.streamId),
               DmMessage() => !shouldMuteDmConversation(
                 DmNarrow.ofMessage(m, selfUserId: selfUserId),
               ),
@@ -1144,10 +1144,7 @@ class MessageStoreImpl extends HasChannelStore
           matches: (m) {
             if (!m.flags.contains(MessageFlag.starred)) return false;
             return switch (m) {
-              StreamMessage() => () {
-                final channel = streams[m.streamId];
-                return channel != null && selfHasContentAccess(channel);
-              }(),
+              StreamMessage() => hasMessageChannelAccess(m.streamId),
               DmMessage() => true,
             };
           },
@@ -1679,6 +1676,7 @@ class MessageStoreImpl extends HasChannelStore
     required LoadedMessageDbAccountState? loaded,
     required MessageCoverage coverage,
     required Map<int, bool> channelHistoryPublic,
+    Set<int> preserveUnconfirmedChannelIds = const {},
   }) {
     return runEpochStartAccessCheckInTxn(
       db,
@@ -1688,11 +1686,13 @@ class MessageStoreImpl extends HasChannelStore
       loaded: loaded,
       coverage: coverage,
       channelHistoryPublic: channelHistoryPublic,
+      preserveUnconfirmedChannelIds: preserveUnconfirmedChannelIds,
     );
   }
 
   void _purgeChannelsFromMemoryOnly(Set<int> channelIds) {
     if (channelIds.isEmpty) return;
+    _unconfirmedPrefetchedChannels.removeAll(channelIds);
     final purgedIds = [
       for (final message in messages.values)
         if (message is StreamMessage && channelIds.contains(message.streamId))
@@ -1909,6 +1909,7 @@ class MessageStoreImpl extends HasChannelStore
       _channelsWithData
         ..clear()
         ..addAll(result.withData);
+      _unconfirmedPrefetchedChannels.clear();
       _coverageThroughEventId = lastEventId;
       _lastLiveAt = result.now;
       _lastRetentionSweepAt = result.now;
@@ -1964,8 +1965,24 @@ class MessageStoreImpl extends HasChannelStore
           final stagingCoverage = _coverage.stage();
           final stagingChannelHistoryPublic = Map<int, bool>.of(_channelHistoryPublic);
 
+          final postWatermarkPrefetchedChannels = <int>{};
+          if (loaded != null) {
+            final highWater = loaded.account.eventHighWater;
+            for (final entry in loaded.intervalsByKey.entries) {
+              final cid = CoverageKeys.channelIdOf(entry.key);
+              if (cid == null) continue;
+              if (entry.value.any((iv) => iv.epoch == 0 && iv.top > highWater)) {
+                postWatermarkPrefetchedChannels.add(cid);
+              }
+            }
+            postWatermarkPrefetchedChannels.addAll(
+              await db.queryPrefetchedChannelIdsAboveInTxn(accountId, highWater),
+            );
+          }
+
           final bool hasPostWatermarkPrefetch = loaded != null && (
-            loaded.intervalsByKey.values.any((list) => list.any(
+            postWatermarkPrefetchedChannels.isNotEmpty
+            || loaded.intervalsByKey.values.any((list) => list.any(
               (iv) => iv.epoch == 0 && iv.top > loaded!.account.eventHighWater))
             || await db.hasPrefetchedRowAboveInTxn(
               accountId, loaded.account.eventHighWater));
@@ -2013,6 +2030,7 @@ class MessageStoreImpl extends HasChannelStore
               channelHistoryPublic: stagingChannelHistoryPublic,
               withData: accessRes.withData,
               purgedChannels: accessRes.purgedChannels,
+              preservedUnconfirmedChannels: const <int>{},
               retentionRes: retentionRes,
               now: now,
               throughEventId: loaded.account.appliedThroughEventId!,
@@ -2088,15 +2106,23 @@ class MessageStoreImpl extends HasChannelStore
             Map<int, int> dbMaxDeletedByChannelId,
             List<int> dbDeletedIds,
           })? retentionRes;
+          final Set<int> preservedUnconfirmedChannels;
           if (eventLogSkipped) {
             // The store's channel/subscription metadata is at initialSnapshot
             // (behind MessageDatabase at ackEventId) and will be immediately
             // replaced via /register; do not purge newer channels against stale
             // metadata.
+            final allLoadedChannels = <int>{
+              ...?loaded?.channelsWithData,
+              for (final key in stagingCoverage.keys)
+                ?CoverageKeys.channelIdOf(key),
+              ...postWatermarkPrefetchedChannels,
+            };
             accessRes = (
-              withData: loaded?.channelsWithData ?? const <int>{},
+              withData: allLoadedChannels,
               purgedChannels: const <int>{},
             );
+            preservedUnconfirmedChannels = allLoadedChannels;
             retentionRes = null;
           } else {
             accessRes = await _runEpochStartAccessCheckInTxn(
@@ -2105,7 +2131,9 @@ class MessageStoreImpl extends HasChannelStore
               loaded: loaded,
               coverage: stagingCoverage,
               channelHistoryPublic: stagingChannelHistoryPublic,
+              preserveUnconfirmedChannelIds: postWatermarkPrefetchedChannels,
             );
+            preservedUnconfirmedChannels = postWatermarkPrefetchedChannels;
             retentionRes = await _runEpochStartRetentionInTxn(
               db,
               accountId: accountId,
@@ -2124,6 +2152,7 @@ class MessageStoreImpl extends HasChannelStore
             channelHistoryPublic: stagingChannelHistoryPublic,
             withData: accessRes.withData,
             purgedChannels: accessRes.purgedChannels,
+            preservedUnconfirmedChannels: preservedUnconfirmedChannels,
             retentionRes: retentionRes,
             now: now,
             throughEventId: ackEventId,
@@ -2165,6 +2194,9 @@ class MessageStoreImpl extends HasChannelStore
       _channelsWithData
         ..clear()
         ..addAll(result.withData);
+      _unconfirmedPrefetchedChannels
+        ..clear()
+        ..addAll(result.preservedUnconfirmedChannels);
       _coverageThroughEventId = result.throughEventId;
       _lastLiveAt = result.lastLiveAt;
       _lastRetentionSweepAt = result.now;
@@ -3283,6 +3315,18 @@ class MessageStoreImpl extends HasChannelStore
   /// returns them again.
   final Set<int> _locationUnknown = {};
 
+  /// Channels whose persisted rows/coverage came from post-watermark background
+  /// notification prefetches (`epoch == 0`) or a skipped event log, preserved
+  /// while `!_confirmed` until `/register` or `getEvents` confirms server state.
+  final Set<int> _unconfirmedPrefetchedChannels = {};
+
+  @override
+  bool hasMessageChannelAccess(int channelId) {
+    final channel = streams[channelId];
+    if (channel != null && selfHasContentAccess(channel)) return true;
+    return !_confirmed && _unconfirmedPrefetchedChannels.contains(channelId);
+  }
+
   /// Whether the store's event queue is confirmed (built from a fresh register,
   /// or a resumed queue after its first successful poll).
   bool _confirmed = true;
@@ -3292,22 +3336,49 @@ class MessageStoreImpl extends HasChannelStore
     final changed = _confirmed != value;
     _confirmed = value;
     if (value) {
+      final purgedOnConfirm = <int>[];
+      final channelFlagsOnConfirm = <int, bool>{};
+      if (_unconfirmedPrefetchedChannels.isNotEmpty) {
+        final candidates = _unconfirmedPrefetchedChannels.toList();
+        _unconfirmedPrefetchedChannels.clear();
+        for (final channelId in candidates) {
+          final channel = streams[channelId];
+          if (channel == null || !selfHasContentAccess(channel)) {
+            _purgeChannel(channelId);
+            purgedOnConfirm.add(channelId);
+          } else {
+            _channelsWithData.add(channelId);
+            _channelHistoryPublic[channelId] = channel.historyPublicToSubscribers;
+            channelFlagsOnConfirm[channelId] = channel.historyPublicToSubscribers;
+          }
+        }
+      }
       _coverage.confirm();
       final now = _nowSeconds();
       _lastLiveAt = now;
-      if (dbActive) {
-        final writer = _dbWriter!;
-        final accountId = _dbAccountId!;
+      final writer = _dbWriter;
+      final accountId = _dbAccountId;
+      if (writer != null
+          && accountId != null
+          && (dbActive || (purgedOnConfirm.isNotEmpty && writer.isPoisoned))) {
         final epoch = _coverage.epoch;
         final dirtyCoverage = _coverage.takeDirtyIntervals();
         unawaited(writer.enqueueWrite<void>((db, {required removalOnly}) async {
-          if (removalOnly || _disposed) return;
+          if (_disposed) return;
           await db.transaction(() async {
             final current = await db.loadAccountEpochAndWatermarkInTxn(accountId);
             if (current == null || current.epoch != epoch) return;
-            await db.updateLastLiveAtInTxn(accountId, now);
-            if (dirtyCoverage.isNotEmpty) {
-              await db.replaceCoverageKeysInTxn(accountId, dirtyCoverage);
+            if (purgedOnConfirm.isNotEmpty) {
+              await db.purgeChannelsInTxn(accountId, purgedOnConfirm);
+            }
+            if (!removalOnly) {
+              if (channelFlagsOnConfirm.isNotEmpty) {
+                await db.upsertChannelsInTxn(accountId, channelFlagsOnConfirm);
+              }
+              await db.updateLastLiveAtInTxn(accountId, now);
+              if (dirtyCoverage.isNotEmpty) {
+                await db.replaceCoverageKeysInTxn(accountId, dirtyCoverage);
+              }
             }
           });
         }).catchError((_) {}));
@@ -3346,8 +3417,7 @@ class MessageStoreImpl extends HasChannelStore
       _ => null,
     };
     if (channelId == null) return true;
-    final channel = streams[channelId];
-    if (channel != null && selfHasContentAccess(channel)) return true;
+    if (hasMessageChannelAccess(channelId)) return true;
     final hasAnyState = _channelsWithData.contains(channelId)
       || _coverage.keys.any((k) => CoverageKeys.channelIdOf(k) == channelId)
       || messages.values.any((m) => m is StreamMessage && m.streamId == channelId);
@@ -3806,8 +3876,7 @@ class MessageStoreImpl extends HasChannelStore
     if (existing != null) {
       if (_locationUnknown.contains(existing.id)) return null;
       if (existing is StreamMessage) {
-        final channel = streams[existing.streamId];
-        if (channel == null || !selfHasContentAccess(channel)) {
+        if (!hasMessageChannelAccess(existing.streamId)) {
           return null;
         }
       }
@@ -3828,7 +3897,12 @@ class MessageStoreImpl extends HasChannelStore
 
     final bool? readOverride;
     if (item.row.channelId != null && subscriptions[item.row.channelId!] == null) {
-      readOverride = true;
+      final cid = item.row.channelId!;
+      readOverride = (streams[cid] == null
+          && !_confirmed
+          && _unconfirmedPrefetchedChannels.contains(cid))
+        ? null
+        : true;
     } else if (isUnreadFromStore != null) {
       final isUnread = isUnreadFromStore(item.row.id);
       readOverride = isUnread == null ? null : !isUnread;
@@ -3858,8 +3932,7 @@ class MessageStoreImpl extends HasChannelStore
             readMark, decoded.id, channelId: decoded.streamId)) {
         return null;
       }
-      final channel = streams[decoded.streamId];
-      if (channel == null || !selfHasContentAccess(channel)) {
+      if (!hasMessageChannelAccess(decoded.streamId)) {
         return null;
       }
     }
@@ -4081,8 +4154,17 @@ class MessageStoreImpl extends HasChannelStore
     };
 
     for (final channelId in candidates) {
-      _channelGeneration[channelId] = (_channelGeneration[channelId] ?? 0) + 1;
       final channel = streams[channelId];
+      if (candidateChannelIds == null
+          && !_confirmed
+          && _unconfirmedPrefetchedChannels.contains(channelId)
+          && channel == null) {
+        // Defer unknown post-watermark prefetched channels until `setConfirmed(true)`
+        // at the end of the catch-up batch, in case `ChannelCreateEvent` is
+        // later in the same batch.
+        continue;
+      }
+      _channelGeneration[channelId] = (_channelGeneration[channelId] ?? 0) + 1;
       if (channel == null || !selfHasContentAccess(channel)) {
         _purgeChannel(channelId);
         continue;
@@ -4107,6 +4189,7 @@ class MessageStoreImpl extends HasChannelStore
   void _purgeChannel(int channelId) {
     _recordEffect(ChannelPurgeEffect(channelId: channelId));
     _channelsWithData.remove(channelId);
+    _unconfirmedPrefetchedChannels.remove(channelId);
     _channelHistoryPublic.remove(channelId);
     if (!_suppressCurrentEventDb) {
       _pendingBatch?.removedChannelIds.add(channelId);

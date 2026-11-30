@@ -162,6 +162,7 @@ Future<({Set<int> withData, Set<int> purgedChannels})> runEpochStartAccessCheckI
   required LoadedMessageDbAccountState? loaded,
   required MessageCoverage coverage,
   required Map<int, bool> channelHistoryPublic,
+  Set<int> preserveUnconfirmedChannelIds = const {},
 }) async {
   final channelsToPurge = <int>{};
   final prevChannels = loaded?.channels ?? const <int, bool>{};
@@ -175,6 +176,12 @@ Future<({Set<int> withData, Set<int> purgedChannels})> runEpochStartAccessCheckI
   for (final channelId in candidates) {
     final channel = channelStore.streams[channelId];
     if (channel == null || !channelStore.selfHasContentAccess(channel)) {
+      if (preserveUnconfirmedChannelIds.contains(channelId)) {
+        // Post-watermark background notification prefetch verified access to
+        // this channel more recently than the unconfirmed persisted snapshot;
+        // preserve it until `/register` or `getEvents` confirms server state.
+        continue;
+      }
       channelsToPurge.add(channelId);
       coverage.dropChannel(channelId);
       channelHistoryPublic.remove(channelId);
@@ -182,8 +189,7 @@ Future<({Set<int> withData, Set<int> purgedChannels})> runEpochStartAccessCheckI
     }
     final prevHistoryPublic = prevChannels[channelId];
     final nowHistoryPublic = channel.historyPublicToSubscribers;
-    if ((prevHistoryPublic == null && !nowHistoryPublic)
-        || (prevHistoryPublic != null && prevHistoryPublic != nowHistoryPublic)) {
+    if (prevHistoryPublic != null && prevHistoryPublic != nowHistoryPublic) {
       if (!nowHistoryPublic) {
         channelsToPurge.add(channelId);
       }

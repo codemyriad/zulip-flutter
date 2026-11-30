@@ -28,6 +28,7 @@ abstract interface class MessageSearchStore {
   Iterable<User> get allUsers;
   User? getUser(int userId);
   bool selfHasContentAccess(ZulipStream channel);
+  bool hasMessageChannelAccess(int channelId);
   bool isTopicVisible(int channelId, TopicName topic);
   bool isTopicVisibleInChannel(int channelId, TopicName topic);
   UserTopicVisibilityPolicy topicVisibilityPolicy(int channelId, TopicName topic);
@@ -624,8 +625,7 @@ class ParsedMessageSearchQuery {
     switch (message) {
       case StreamMessage():
         if (isDm == true) return false;
-        final channel = store.streams[message.streamId];
-        if (channel == null || !store.selfHasContentAccess(channel)) {
+        if (!store.hasMessageChannelAccess(message.streamId)) {
           return false;
         }
         final allowed = sqlSpec.allowedChannelIds;
@@ -644,6 +644,8 @@ class ParsedMessageSearchQuery {
         }
 
         final sub = store.subscriptions[message.streamId];
+        final unknownUnconfirmedChannel = store.streams[message.streamId] == null
+          && store.hasMessageChannelAccess(message.streamId);
         final isVisibleInCh = store.isTopicVisibleInChannel(message.streamId, message.topic);
         final policy = store.topicVisibilityPolicy(message.streamId, message.topic);
         final isMuted = !isVisibleInCh
@@ -652,7 +654,9 @@ class ParsedMessageSearchQuery {
           if (!hasExplicitChannelScope && sub == null) return false;
           if (!isMuted) return false;
         } else if (requiredMuted == false) {
-          if (!hasExplicitChannelScope && sub == null) return false;
+          if (!hasExplicitChannelScope && sub == null && !unknownUnconfirmedChannel) {
+            return false;
+          }
           if (isMuted) return false;
         } else if (requiredStarred == true || requiredMentioned == true) {
           // Starred and mentions filters include messages even in muted
@@ -664,11 +668,15 @@ class ParsedMessageSearchQuery {
             if (!isVisibleInCh) return false;
           } else if (hasExplicitTopicScope) {
             // Explicit `topic:` bypasses topic muting while respecting channel subscription/muting.
-            if (sub == null || (sub.isMuted && policy == UserTopicVisibilityPolicy.none)) {
+            if (!unknownUnconfirmedChannel
+                && (sub == null || (sub.isMuted && policy == UserTopicVisibilityPolicy.none))) {
               return false;
             }
           } else {
-            if (!store.isTopicVisible(message.streamId, message.topic)) return false;
+            if (!unknownUnconfirmedChannel
+                && !store.isTopicVisible(message.streamId, message.topic)) {
+              return false;
+            }
           }
         }
 

@@ -554,6 +554,125 @@ void main() {
       await checkChannelPurgedEverywhere(setup.global, store, stream.streamId);
       setup.um.dispose();
     }));
+
+    test('unconfirmed post-watermark prefetched channel is preserved offline and purged on confirm if inaccessible', () => awaitFakeAsync((async) async {
+      UpdateMachine.debugEnableFetchEmojiData = false;
+      final general = eg.stream(streamId: 10, name: 'General', inviteOnly: false);
+      final secretNew = eg.stream(
+        streamId: 99,
+        name: 'SecretNew',
+        inviteOnly: true,
+        historyPublicToSubscribers: false,
+      );
+      final setup1 = await startDbStore(
+        streams: [general],
+        subscriptions: [eg.subscription(general)],
+        maxMessageId: 100,
+        lastEventId: 10,
+      );
+      async.elapse(Duration.zero);
+      final writer = setup1.global.backend.messageDbWriterForAccount(eg.selfAccount.id);
+      await writer.drainForTesting();
+      setup1.um.dispose();
+
+      // Persist Stage-1 snapshot at event 10 (without `secretNew`).
+      final persistedSnap = eg.initialSnapshot(
+        queueId: 'q1',
+        lastEventId: 10,
+        maxMessageId: 100,
+        realmUsers: [eg.selfUser, eg.otherUser],
+        streams: [general],
+        subscriptions: [eg.subscription(general)],
+      );
+      setup1.global.backend.seedServerData(
+        eg.selfAccount.id,
+        snapshotJson: snapshotToJson(persistedSnap),
+        lastEventId: 10,
+      );
+
+      // Background prefetch writes post-watermark message 205 (`epoch == 0`) in `secretNew`.
+      final prefetchedMsg = eg.streamMessage(
+        id: 205,
+        stream: secretNew,
+        topic: 'Gadget',
+        sender: eg.otherUser,
+      );
+      final bgConn = FakeApiConnection.fromAccount(eg.selfAccount, useBinding: false);
+      bgConn.prepare(json: eg.newestGetMessagesResult(
+        messages: [prefetchedMsg],
+        foundOldest: true,
+        historyLimited: false,
+      ).toJson());
+      await prefetchUnloadedNotificationMessages(
+        account: eg.selfAccount,
+        writer: writer,
+        openConnection: () => bgConn,
+        canProceedUnloaded: () => true,
+        narrow: TopicNarrow(secretNew.streamId, eg.t('Gadget')),
+        targetMessageId: 205,
+      );
+      await writer.drainForTesting();
+
+      // Cold start from persisted snapshot; pause poll before confirmation so store is `!confirmed`.
+      setup1.conn.prepare(
+        delay: const Duration(seconds: 5),
+        json: {
+          'result': 'success',
+          'msg': '',
+          'events': <Object>[],
+          'queue_id': 'q1',
+        },
+      );
+      final um2 = await UpdateMachine.load(
+        setup1.global,
+        eg.selfAccount.id,
+        allowPersisted: true,
+      );
+      final store2 = um2.store;
+      await writer.drainForTesting();
+      check(store2.confirmed).isFalse();
+
+      // While unconfirmed, `secretNew` is preserved and readable locally.
+      final windowBeforeConfirm = await store2.localWindowAsync(
+        TopicNarrow(secretNew.streamId, eg.t('Gadget')),
+        const NumericAnchor(205),
+        50,
+        20,
+        afterFailure: true,
+      );
+      check(windowBeforeConfirm).isNotNull();
+      check(windowBeforeConfirm!.messages.map((m) => m.id)).deepEquals([205]);
+
+      // Mid-batch global role/user update before `setConfirmed(true)` does not prematurely
+      // purge unknown unconfirmed prefetched channels, and once `poll()` confirms without
+      // `secretNew` in `streams`, `setConfirmed(true)` purges it everywhere.
+      await store2.handleEvent(RealmUserUpdateEvent(
+        id: 11,
+        userId: eg.otherUser.userId,
+        fullName: 'Other Renamed',
+      ));
+      check(await store2.localWindowAsync(
+        TopicNarrow(secretNew.streamId, eg.t('Gadget')),
+        const NumericAnchor(205),
+        50,
+        20,
+        afterFailure: true,
+      )).isNotNull();
+
+      async.elapse(const Duration(seconds: 6));
+      um2.debugPauseLoop();
+      await writer.drainForTesting();
+      check(store2.confirmed).isTrue();
+      await checkChannelPurgedEverywhere(setup1.global, store2, secretNew.streamId);
+      check(await store2.localWindowAsync(
+        TopicNarrow(secretNew.streamId, eg.t('Gadget')),
+        const NumericAnchor(205),
+        50,
+        20,
+        afterFailure: true,
+      )).isNull();
+      um2.dispose();
+    }));
   });
 
   group('retention policy with coverage clipping', () {
