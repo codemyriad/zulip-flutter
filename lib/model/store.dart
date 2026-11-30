@@ -234,7 +234,8 @@ abstract class GlobalStore extends ChangeNotifier {
         if (store.disposed) continue;
         final um = store.updateMachine;
         if (um != null) {
-          unawaited(store.initMessageDbFromRegister(lastEventId: um.lastEventId));
+          unawaited(store.initMessageDbFromRegister(lastEventId: um.lastEventId)
+            .then((_) => um.maybePrefetchUnreadNotifications()));
         } else {
           store.debugSetCoverageEnabled(true);
         }
@@ -1416,6 +1417,117 @@ class PerAccountStore extends PerAccountStoreBase with
     recentSenders.handleMessages(fetched); // TODO(#824)
   }
 
+  /// Maximum number of uncovered unread notifiable conversations prefetched on
+  /// connect or event-stream recovery.
+  static const int kMaxUnreadNotificationPrefetches = 5;
+
+  static const int _maxUnreadNotificationCandidatesToCheck = 20;
+
+  bool _prefetchingUnreadNotifications = false;
+
+  /// Prefetch up to [kMaxUnreadNotificationPrefetches] recent uncovered unread
+  /// DMs, @-mentions, and followed/push-enabled topics so notifications missed
+  /// while poorly connected (or received on iOS) are readable offline.
+  Future<void> maybePrefetchUnreadNotifications({
+    bool Function()? shouldContinue,
+    Future<void>? abortTrigger,
+  }) async {
+    if (_disposed || !dbActive || _prefetchingUnreadNotifications) return;
+    if (shouldContinue != null && !shouldContinue()) return;
+    if (!connectivityMonitor.hasConnectivity) return;
+
+    final candidates = <({
+      SendableNarrow narrow,
+      int targetMessageId,
+      int sortMessageId,
+    })>[];
+
+    for (final MapEntry(key: dmNarrow, value: messageIds) in unreads.dms.entries) {
+      if (messageIds.isEmpty || shouldMuteDmConversation(dmNarrow)) continue;
+      final latestId = messageIds.last;
+      candidates.add((
+        narrow: dmNarrow,
+        targetMessageId: latestId,
+        sortMessageId: latestId,
+      ));
+    }
+
+    for (final MapEntry(key: streamId, value: topics) in unreads.streams.entries) {
+      final channel = streams[streamId];
+      if (channel == null || !selfHasContentAccess(channel)) continue;
+      final sub = subscriptions[streamId];
+      for (final MapEntry(key: topic, value: messageIds) in topics.entries) {
+        if (messageIds.isEmpty) continue;
+        int latestMentionIndex = -1;
+        if (unreads.mentions.isNotEmpty) {
+          for (int i = messageIds.length - 1; i >= 0; i--) {
+            if (unreads.mentions.contains(messageIds[i])) {
+              latestMentionIndex = i;
+              break;
+            }
+          }
+        }
+        final isFollowedOrPush = isTopicVisible(streamId, topic)
+          && (topicVisibilityPolicy(streamId, topic) == UserTopicVisibilityPolicy.followed
+              || (sub != null && sub.pushNotifications == true));
+        if (latestMentionIndex != -1) {
+          final mentionId = messageIds[latestMentionIndex];
+          final latestId = messageIds.last;
+          final targetId = (messageIds.length - 1 - latestMentionIndex) < kNotificationPrefetchBefore
+            ? latestId
+            : mentionId;
+          final sortId = isFollowedOrPush ? latestId : mentionId;
+          candidates.add((
+            narrow: TopicNarrow(streamId, topic),
+            targetMessageId: targetId,
+            sortMessageId: sortId,
+          ));
+        } else if (isFollowedOrPush) {
+          final latestId = messageIds.last;
+          candidates.add((
+            narrow: TopicNarrow(streamId, topic),
+            targetMessageId: latestId,
+            sortMessageId: latestId,
+          ));
+        }
+      }
+    }
+
+    if (candidates.isEmpty) return;
+    candidates.sort((a, b) => b.sortMessageId.compareTo(a.sortMessageId));
+
+    _prefetchingUnreadNotifications = true;
+    try {
+      int attemptedFetches = 0;
+      for (final candidate in candidates.take(_maxUnreadNotificationCandidatesToCheck)) {
+        if (_disposed || !dbActive || !connectivityMonitor.hasConnectivity) return;
+        if (shouldContinue != null && !shouldContinue()) return;
+        if (await _messages.isNotificationAlreadyCovered(
+              candidate.narrow, candidate.targetMessageId)) {
+          continue;
+        }
+        if (_disposed || !dbActive || !connectivityMonitor.hasConnectivity) return;
+        if (shouldContinue != null && !shouldContinue()) return;
+        attemptedFetches++;
+        await prefetchNotificationMessages(
+          narrow: candidate.narrow,
+          messageId: candidate.targetMessageId,
+          abortTrigger: abortTrigger,
+        );
+        if (_disposed || !dbActive) return;
+        if (shouldContinue != null && !shouldContinue()) return;
+        if (!await _messages.isNotificationAlreadyCovered(
+              candidate.narrow, candidate.targetMessageId)) {
+          // Stop early if the network prefetch failed (e.g. connection dropped).
+          return;
+        }
+        if (attemptedFetches >= kMaxUnreadNotificationPrefetches) return;
+      }
+    } finally {
+      _prefetchingUnreadNotifications = false;
+    }
+  }
+
   @protected
   @override
   MessageStore get messageStore => _messages;
@@ -2433,6 +2545,7 @@ class UpdateMachine {
       lastEventId: initialSnapshot.lastEventId);
     updateMachine.poll();
     unawaited(updateMachine.fetchEmojiData(initialSnapshot.serverEmojiDataUrl));
+    unawaited(updateMachine.maybePrefetchUnreadNotifications());
     store.presence.start();
     return updateMachine;
   }
@@ -2960,6 +3073,8 @@ class UpdateMachine {
           if (_disposed) return;
           continue;
         }
+        final wasRecoveringOrUnconfirmed =
+          store.isRecoveringEventStream || _eventQueueUnconfirmed;
         _clearPollErrors();
 
         final events = result.events;
@@ -3052,6 +3167,9 @@ class UpdateMachine {
           }
           // Now the store's data about this device is up to date.
           store.pushDevices.start();
+        }
+        if (wasRecoveringOrUnconfirmed) {
+          unawaited(maybePrefetchUnreadNotifications());
         }
       }
     } catch (e, stackTrace) {
@@ -3580,6 +3698,34 @@ class UpdateMachine {
   static set debugEnableFetchEmojiData(bool value) {
     assert(() {
       _debugEnableFetchEmojiData = value;
+      return true;
+    }());
+  }
+
+  /// Prefetch recent uncovered unread notifications when connected, if enabled.
+  Future<void> maybePrefetchUnreadNotifications() async {
+    if (!debugEnablePrefetchUnreadNotifications || _disposed) return;
+    await store.maybePrefetchUnreadNotifications(
+      shouldContinue: () => !_disposed,
+    );
+  }
+
+  /// In debug mode, controls whether [maybePrefetchUnreadNotifications] should
+  /// have its normal effect.
+  ///
+  /// Outside of debug mode, this is always true and the setter has no effect.
+  static bool get debugEnablePrefetchUnreadNotifications {
+    bool result = true;
+    assert(() {
+      result = _debugEnablePrefetchUnreadNotifications;
+      return true;
+    }());
+    return result;
+  }
+  static bool _debugEnablePrefetchUnreadNotifications = true;
+  static set debugEnablePrefetchUnreadNotifications(bool value) {
+    assert(() {
+      _debugEnablePrefetchUnreadNotifications = value;
       return true;
     }());
   }

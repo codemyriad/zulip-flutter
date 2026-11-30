@@ -67,6 +67,7 @@ class TestZulipBinding extends ZulipBinding {
   void initInstance() {
     super.initInstance();
     _instance = this;
+    UpdateMachine.debugEnablePrefetchUnreadNotifications = false;
   }
 
   /// Reset all test data to a clean state.
@@ -78,6 +79,7 @@ class TestZulipBinding extends ZulipBinding {
   void reset() {
     ZulipApp.debugReset();
     MessageListView.debugOnLiveRevalidationChanged = null;
+    UpdateMachine.debugEnablePrefetchUnreadNotifications = false;
     _resetStore();
     _resetCanLaunchUrl();
     _resetLaunchUrl();

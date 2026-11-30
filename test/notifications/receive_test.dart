@@ -941,5 +941,126 @@ void main() {
         testBinding.customGlobalStore = null;
         onlineThenOfflineGlobal.dispose();
       })));
+
+    test('online connect and poll recovery prefetch recent uncovered unread DMs, mentions, and followed topics', () =>
+      awaitFakeAsync(initialTime: baseTime, (async) async {
+        UpdateMachine.debugEnableFetchEmojiData = false;
+        addTearDown(() => UpdateMachine.debugEnableFetchEmojiData = true);
+        UpdateMachine.debugEnablePrefetchUnreadNotifications = true;
+        Presence.debugEnable = false;
+        addTearDown(() => Presence.debugEnable = true);
+
+        final general = eg.stream(streamId: 10, name: 'general');
+        final alerts = eg.stream(streamId: 11, name: 'alerts');
+        final global = eg.globalStore();
+        addTearDown(() async {
+          await global.backend.closeMessageDb();
+          global.dispose();
+        });
+        await global.settings.setBool(BoolGlobalSetting.messageDatabase, true);
+        await global.insertAccount(eg.selfAccount.toCompanion(false));
+        global.useCachedApiConnections = true;
+        final conn = global.apiConnectionFromAccount(eg.selfAccount) as FakeApiConnection;
+
+        final dmMsg1 = eg.dmMessage(id: 249, from: eg.otherUser, to: [eg.selfUser], content: '<p>Earlier DM</p>');
+        final dmMsg2 = eg.dmMessage(id: 250, from: eg.otherUser, to: [eg.selfUser], content: '<p>Unread DM</p>');
+        final mentionCtx = eg.streamMessage(id: 301, stream: general, topic: 'deploy', content: '<p>Deploy started</p>');
+        final mentionMsg = eg.streamMessage(
+          id: 302,
+          stream: general,
+          topic: 'deploy',
+          content: '<p>@self check logs</p>',
+          flags: [MessageFlag.mentioned],
+        );
+        final followedCtx = eg.streamMessage(id: 219, stream: alerts, topic: 'pager', content: '<p>CPU spike</p>');
+        final followedMsg = eg.streamMessage(id: 220, stream: alerts, topic: 'pager', content: '<p>Still elevated</p>');
+
+        final snap = eg.initialSnapshot(
+          queueId: 'q1',
+          lastEventId: 10,
+          maxMessageId: 302,
+          realmUsers: [eg.selfUser, eg.otherUser],
+          streams: [general, alerts],
+          subscriptions: [eg.subscription(general), eg.subscription(alerts)],
+          userTopics: [
+            eg.userTopicItem(alerts, 'pager', UserTopicVisibilityPolicy.followed),
+          ],
+          unreadMsgs: eg.unreadMsgs(
+            dms: [UnreadDmSnapshot(otherUserId: eg.otherUser.userId, unreadMessageIds: [250])],
+            channels: [
+              UnreadChannelSnapshot(streamId: general.streamId, topic: TopicName('deploy'), unreadMessageIds: [302]),
+              UnreadChannelSnapshot(streamId: alerts.streamId, topic: TopicName('pager'), unreadMessageIds: [220]),
+              // Unfollowed, non-mentioned channel unread — must NOT be prefetched.
+              UnreadChannelSnapshot(streamId: general.streamId, topic: TopicName('chatter'), unreadMessageIds: [290]),
+            ],
+            mentions: [302],
+          ),
+        );
+
+        // 1. /register
+        conn.prepare(json: _snapshotToJson(snap));
+        // 2. initial getEvents poll
+        conn.prepare(
+          delay: const Duration(seconds: 30),
+          json: {'result': 'success', 'msg': '', 'events': <Object>[], 'queue_id': 'q1'},
+        );
+        // 3..5. Sequential prefetches ordered descending by sortMessageId: 302 (mention), 250 (DM), 220 (followed).
+        conn.prepare(json: eg.newestGetMessagesResult(foundOldest: true, messages: [mentionCtx, mentionMsg]).toJson()..['anchor'] = 302);
+        conn.prepare(json: eg.newestGetMessagesResult(foundOldest: true, messages: [dmMsg1, dmMsg2]).toJson()..['anchor'] = 250);
+        conn.prepare(json: eg.newestGetMessagesResult(foundOldest: true, messages: [followedCtx, followedMsg]).toJson()..['anchor'] = 220);
+
+        final um = await UpdateMachine.load(global, eg.selfAccount.id, allowPersisted: false);
+        um.debugPauseLoop();
+        async.elapse(const Duration(milliseconds: 50));
+        final writer = global.backend.messageDbWriterForAccount(eg.selfAccount.id);
+        await writer.drainForTesting();
+        async.elapse(Duration.zero);
+
+        final store = um.store;
+        final requests = conn.takeRequests();
+        // 1 register + 1 events + 3 getMessages (chatter topic 290 was skipped).
+        check(requests).length.equals(5);
+
+        // Verify all 3 conversations (with preceding context!) are available offline,
+        // while unfollowed 'chatter' is not cached.
+        final dmNarrow = DmNarrow.withUser(eg.otherUser.userId, selfUserId: eg.selfUser.userId);
+        final mentionWin = await store.localWindowAsync(
+          TopicNarrow(general.streamId, TopicName('deploy')),
+          const NumericAnchor(302),
+          50,
+          20,
+          afterFailure: true,
+        );
+        check(mentionWin).isNotNull();
+        check(mentionWin!.messages.map((m) => m.id)).deepEquals([301, 302]);
+
+        final dmWin = await store.localWindowAsync(dmNarrow, const NumericAnchor(250), 50, 20, afterFailure: true);
+        check(dmWin).isNotNull();
+        check(dmWin!.messages.map((m) => m.id)).deepEquals([249, 250]);
+
+        final followedWin = await store.localWindowAsync(
+          TopicNarrow(alerts.streamId, TopicName('pager')),
+          const NumericAnchor(220),
+          50,
+          20,
+          afterFailure: true,
+        );
+        check(followedWin).isNotNull();
+        check(followedWin!.messages.map((m) => m.id)).deepEquals([219, 220]);
+
+        check(await store.localWindowAsync(
+          TopicNarrow(general.streamId, TopicName('chatter')),
+          const NumericAnchor(290),
+          50,
+          20,
+          afterFailure: true,
+        )).isNull();
+
+        // Calling maybePrefetchUnreadNotifications again when already covered makes zero HTTP requests.
+        await um.maybePrefetchUnreadNotifications();
+        check(conn.takeRequests()).isEmpty();
+
+        store.dispose();
+      }));
   });
 }

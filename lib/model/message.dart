@@ -2677,6 +2677,12 @@ class MessageStoreImpl extends HasChannelStore
     }
   }
 
+  Future<bool> isNotificationAlreadyCovered(SendableNarrow narrow, int targetId) {
+    final key = coverageKey(narrow);
+    if (key == null) return Future.value(true);
+    return _isNotificationAlreadyCovered(narrow, key, targetId);
+  }
+
   Future<bool> _isNotificationAlreadyCovered(
     SendableNarrow narrow,
     String key,
