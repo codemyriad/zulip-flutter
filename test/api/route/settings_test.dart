@@ -34,6 +34,12 @@ void main() {
           case UserSettingName.presenceEnabled:
             newSettings[name] = true;
             expectedBodyFields['presence_enabled'] = 'true';
+          case UserSettingName.enableStreamPushNotifications:
+            newSettings[name] = true;
+            expectedBodyFields['enable_stream_push_notifications'] = 'true';
+          case UserSettingName.enableFollowedTopicPushNotifications:
+            newSettings[name] = false;
+            expectedBodyFields['enable_followed_topic_push_notifications'] = 'false';
         }
       }
 

@@ -571,6 +571,10 @@ const _$UserSettingNameEnumMap = {
   UserSettingName.emojiset: 'emojiset',
   UserSettingName.webInboxShowChannelFolders: 'web_inbox_show_channel_folders',
   UserSettingName.presenceEnabled: 'presence_enabled',
+  UserSettingName.enableStreamPushNotifications:
+      'enable_stream_push_notifications',
+  UserSettingName.enableFollowedTopicPushNotifications:
+      'enable_followed_topic_push_notifications',
 };
 
 const _$EmojisetEnumMap = {

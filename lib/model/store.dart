@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:drift/drift.dart';
@@ -22,6 +23,7 @@ import '../api/backoff.dart';
 import '../api/route/realm.dart';
 import '../host/ios_native.g.dart';
 import '../log.dart';
+import '../notifications/android_display.dart';
 import '../notifications/ios_service.dart';
 import 'actions.dart';
 import 'autocomplete.dart';
@@ -273,6 +275,8 @@ abstract class GlobalStore extends ChangeNotifier {
       }
     }
     _perAccountStores.clear();
+    _reloadingPerAccountStores.clear();
+    _pendingNotifPrefetchesByAccount.clear();
     settings.removeListener(_handleSettingsChanged);
     _connectivityMonitor?.dispose();
     super.dispose();
@@ -304,6 +308,7 @@ abstract class GlobalStore extends ChangeNotifier {
 
   int get debugNumPerAccountStoresLoading => _perAccountStoresLoading.length;
   final Map<int, Future<PerAccountStore>> _perAccountStoresLoading = {};
+  final Map<int, Future<PerAccountStore>> _reloadingPerAccountStores = {};
 
   /// The store's per-account data for the given account, if already loaded.
   ///
@@ -313,14 +318,82 @@ abstract class GlobalStore extends ChangeNotifier {
 
   final Map<(int, String), Future<void>> _inFlightUnloadedNotifPrefetches = {};
   final Map<(int, String), int> _pendingUnloadedNotifPrefetchMaxId = {};
+  final Map<int, Map<String, ({SendableNarrow narrow, int minMessageId, int maxMessageId})>>
+    _pendingNotifPrefetchesByAccount = {};
+
+  void _recordPendingNotificationPrefetch(
+    int accountId,
+    String key,
+    SendableNarrow narrow,
+    int messageId,
+  ) {
+    final byKey = _pendingNotifPrefetchesByAccount[accountId] ??= {};
+    final existing = byKey[key];
+    if (existing == null) {
+      if (byKey.length >= 50) {
+        byKey.remove(byKey.keys.first);
+      }
+      byKey[key] = (narrow: narrow, minMessageId: messageId, maxMessageId: messageId);
+    } else {
+      byKey[key] = (
+        narrow: narrow,
+        minMessageId: math.min(existing.minMessageId, messageId),
+        maxMessageId: math.max(existing.maxMessageId, messageId),
+      );
+    }
+  }
+
+  void _clearPendingNotificationPrefetch(int accountId, String key, int completedMessageId) {
+    final byKey = _pendingNotifPrefetchesByAccount[accountId];
+    if (byKey == null) return;
+    final existing = byKey[key];
+    if (existing == null) return;
+    final minCovered = completedMessageId >= existing.minMessageId
+      && (completedMessageId - existing.minMessageId) < kNotificationPrefetchBefore;
+    final maxCovered = completedMessageId >= existing.maxMessageId;
+    if (minCovered && maxCovered) {
+      byKey.remove(key);
+      if (byKey.isEmpty) {
+        _pendingNotifPrefetchesByAccount.remove(accountId);
+      }
+    } else if (maxCovered) {
+      byKey[key] = (
+        narrow: existing.narrow,
+        minMessageId: existing.minMessageId,
+        maxMessageId: existing.minMessageId,
+      );
+    } else if (minCovered) {
+      byKey[key] = (
+        narrow: existing.narrow,
+        minMessageId: existing.maxMessageId,
+        maxMessageId: existing.maxMessageId,
+      );
+    }
+  }
+
+  List<({SendableNarrow narrow, int messageId})> _pendingNotificationPrefetchesForAccount(
+    int accountId,
+  ) {
+    final byKey = _pendingNotifPrefetchesByAccount[accountId];
+    if (byKey == null || byKey.isEmpty) return const [];
+    final result = <({SendableNarrow narrow, int messageId})>[];
+    for (final entry in byKey.values) {
+      result.add((narrow: entry.narrow, messageId: entry.maxMessageId));
+      if (entry.minMessageId != entry.maxMessageId
+          && (entry.maxMessageId - entry.minMessageId) >= kNotificationPrefetchBefore) {
+        result.add((narrow: entry.narrow, messageId: entry.minMessageId));
+      }
+    }
+    return result;
+  }
 
   /// Prefetch messages around [messageId] in [narrow] for [account] when a
   /// notification arrives, so the conversation is available offline.
   ///
   /// Does nothing unless [BoolGlobalSetting.messageDatabase] is enabled.
   /// Routes through the loaded [PerAccountStore] when one is in memory (or
-  /// currently loading), and otherwise writes directly to [MessageDatabase].
-  /// Never throws.
+  /// currently loading/reloading), and otherwise writes directly to
+  /// [MessageDatabase]. Never throws.
   Future<void> prefetchNotificationMessages(
     Account account, {
     required SendableNarrow narrow,
@@ -331,30 +404,64 @@ abstract class GlobalStore extends ChangeNotifier {
     if (_disposed || !settings.getBool(BoolGlobalSetting.messageDatabase)) return;
     if (getAccount(account.id) == null) return;
 
-    if (perAccountSync(account.id) case final loadedStore?) {
-      await loadedStore.prefetchNotificationMessages(
-        narrow: narrow,
-        messageId: messageId,
-        abortTrigger: abortTrigger,
-      );
-      return;
+    final key = coverageKey(narrow);
+    if (key == null) return;
+    _recordPendingNotificationPrefetch(account.id, key, narrow, messageId);
+
+    var aborted = false;
+    if (abortTrigger != null) {
+      unawaited(abortTrigger.then((_) {
+        aborted = true;
+      }));
     }
-    if (_perAccountStoresLoading.containsKey(account.id)) {
+
+    Future<PerAccountStore?> awaitInFlightStore(Future<PerAccountStore> storeFuture) async {
       try {
-        final loadedStore = await perAccount(account.id);
-        await loadedStore.prefetchNotificationMessages(
+        if (abortTrigger == null) return await storeFuture;
+        return await Future.any<PerAccountStore?>([
+          storeFuture,
+          abortTrigger.then((_) => null),
+        ]);
+      } catch (e) {
+        assert(debugLog('Notification prefetch while loading/reloading store failed: $e'));
+        return null;
+      }
+    }
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+      if (_disposed || aborted || !settings.getBool(BoolGlobalSetting.messageDatabase)) return;
+      if (getAccount(account.id) == null) return;
+
+      if (_reloadingPerAccountStores[account.id] case final reloadingFuture?) {
+        final reloadedStore = await awaitInFlightStore(reloadingFuture);
+        if (reloadedStore == null) return;
+        continue;
+      }
+      if (perAccountSync(account.id) case final loadedStore?) {
+        final outcome = await loadedStore._prefetchNotificationMessagesInternal(
           narrow: narrow,
           messageId: messageId,
           abortTrigger: abortTrigger,
         );
-      } catch (e) {
-        assert(debugLog('Notification prefetch while loading store failed: $e'));
+        if (outcome.completed) {
+          _clearPendingNotificationPrefetch(account.id, key, messageId);
+          return;
+        }
+        if (loadedStore.disposed
+            || !identical(perAccountSync(account.id), loadedStore)
+            || _reloadingPerAccountStores.containsKey(account.id)) {
+          continue;
+        }
+        return;
       }
-      return;
+      if (_perAccountStoresLoading.containsKey(account.id)) {
+        final loadedStore = await awaitInFlightStore(perAccount(account.id));
+        if (loadedStore == null) return;
+        continue;
+      }
+      break;
     }
 
-    final key = coverageKey(narrow);
-    if (key == null) return;
     final coalesceKey = (account.id, key);
     final existingInFlight = _inFlightUnloadedNotifPrefetches[coalesceKey];
     if (existingInFlight != null) {
@@ -371,28 +478,44 @@ abstract class GlobalStore extends ChangeNotifier {
     try {
       var targetId = messageId;
       while (!_disposed
+          && !aborted
           && settings.getBool(BoolGlobalSetting.messageDatabase)
           && getAccount(account.id) != null) {
+        if (_reloadingPerAccountStores[account.id] case final reloadingFuture?) {
+          final reloadedStore = await awaitInFlightStore(reloadingFuture);
+          if (reloadedStore == null) break;
+          continue;
+        }
         if (perAccountSync(account.id) case final loadedStore?) {
-          await loadedStore.prefetchNotificationMessages(
+          final outcome = await loadedStore._prefetchNotificationMessagesInternal(
             narrow: narrow,
             messageId: targetId,
             abortTrigger: abortTrigger,
           );
+          if (outcome.completed) {
+            _clearPendingNotificationPrefetch(account.id, key, targetId);
+          } else if (loadedStore.disposed
+              || !identical(perAccountSync(account.id), loadedStore)
+              || _reloadingPerAccountStores.containsKey(account.id)) {
+            continue;
+          }
           final nextId = _pendingUnloadedNotifPrefetchMaxId.remove(coalesceKey);
           if (nextId == null) break;
           targetId = nextId;
           continue;
         }
         if (_perAccountStoresLoading.containsKey(account.id)) {
-          try {
-            final loadedStore = await perAccount(account.id);
-            await loadedStore.prefetchNotificationMessages(
+          final loadedStore = await awaitInFlightStore(perAccount(account.id));
+          if (loadedStore != null) {
+            final outcome = await loadedStore._prefetchNotificationMessagesInternal(
               narrow: narrow,
               messageId: targetId,
               abortTrigger: abortTrigger,
             );
-          } catch (_) {}
+            if (outcome.completed) {
+              _clearPendingNotificationPrefetch(account.id, key, targetId);
+            }
+          }
           final nextId = _pendingUnloadedNotifPrefetchMaxId.remove(coalesceKey);
           if (nextId == null) break;
           targetId = nextId;
@@ -404,7 +527,7 @@ abstract class GlobalStore extends ChangeNotifier {
         }
 
         final currentAccount = getAccount(account.id)!;
-        final handledUnloaded = await prefetchUnloadedNotificationMessages(
+        final unloadedOutcome = await prefetchUnloadedNotificationMessages(
           account: currentAccount,
           writer: _backend.messageDbWriterForAccount(account.id),
           openConnection: () => apiConnectionFromAccount(currentAccount),
@@ -413,18 +536,24 @@ abstract class GlobalStore extends ChangeNotifier {
             && getAccount(account.id) != null
             && perAccountSync(account.id) == null
             && !_perAccountStoresLoading.containsKey(account.id)
+            && !_reloadingPerAccountStores.containsKey(account.id)
             && (externalCanProceedUnloaded == null || externalCanProceedUnloaded()),
           narrow: narrow,
           targetMessageId: targetId,
           abortTrigger: abortTrigger,
         );
-        if (!handledUnloaded) {
-          if (externalCanProceedUnloaded != null && !externalCanProceedUnloaded()) {
+        switch (unloadedOutcome) {
+          case UnloadedPrefetchOutcome.completed:
+            _clearPendingNotificationPrefetch(account.id, key, targetId);
+          case UnloadedPrefetchOutcome.yieldToLoadedStore:
+            if (externalCanProceedUnloaded != null && !externalCanProceedUnloaded()) {
+              return;
+            }
+            // A PerAccountStore started loading concurrently in this isolate;
+            // loop around to delegate targetId to it instead.
+            continue;
+          case UnloadedPrefetchOutcome.failed:
             break;
-          }
-          // A PerAccountStore started loading concurrently in this isolate;
-          // loop around to delegate targetId to it instead.
-          continue;
         }
         final nextId = _pendingUnloadedNotifPrefetchMaxId.remove(coalesceKey);
         if (nextId == null) break;
@@ -485,8 +614,20 @@ abstract class GlobalStore extends ChangeNotifier {
     assert(_accounts.containsKey(accountId));
     assert(_perAccountStores.containsKey(accountId));
     assert(!_perAccountStoresLoading.containsKey(accountId));
-    final store = await loadPerAccount(accountId, allowPersisted: false);
-    _setPerAccount(accountId, store);
+    Future<PerAccountStore>? reloadFuture;
+    reloadFuture = (() async {
+      final store = await loadPerAccount(accountId, allowPersisted: false);
+      _setPerAccount(accountId, store);
+      return store;
+    })();
+    _reloadingPerAccountStores[accountId] = reloadFuture;
+    try {
+      await reloadFuture;
+    } finally {
+      if (identical(_reloadingPerAccountStores[accountId], reloadFuture)) {
+        unawaited(_reloadingPerAccountStores.remove(accountId));
+      }
+    }
   }
 
   void _setPerAccount(int accountId, PerAccountStore store) {
@@ -755,6 +896,8 @@ abstract class GlobalStore extends ChangeNotifier {
     _accounts.remove(accountId);
     _perAccountStores.remove(accountId)?.dispose();
     unawaited(_perAccountStoresLoading.remove(accountId));
+    unawaited(_reloadingPerAccountStores.remove(accountId));
+    _pendingNotifPrefetchesByAccount.remove(accountId);
     pushKeys.removeAccount(accountId);
     ZulipBinding.instance.clearMemoryImageCache();
     unawaited(ZulipBinding.instance.imageDiskCache.removeAccount(accountId)
@@ -1415,27 +1558,108 @@ class PerAccountStore extends PerAccountStoreBase with
     required int messageId,
     Future<void>? abortTrigger,
   }) async {
-    if (_disposed) return;
-    final fetched = await _messages.prefetchNotificationMessages(
+    await _prefetchNotificationMessagesInternal(
       narrow: narrow,
       messageId: messageId,
       abortTrigger: abortTrigger,
     );
-    if (_disposed || fetched.isEmpty) return;
-    recentSenders.handleMessages(fetched); // TODO(#824)
+  }
+
+  Future<({bool completed, bool networkFailed})> _prefetchNotificationMessagesInternal({
+    required SendableNarrow narrow,
+    required int messageId,
+    Future<void>? abortTrigger,
+  }) async {
+    if (_disposed) return (completed: false, networkFailed: true);
+    final outcome = await _messages.prefetchNotificationMessages(
+      narrow: narrow,
+      messageId: messageId,
+      abortTrigger: abortTrigger,
+    );
+    if (!_disposed && outcome.messages.isNotEmpty) {
+      recentSenders.handleMessages(outcome.messages); // TODO(#824)
+    }
+    if (_disposed) return (completed: false, networkFailed: true);
+    return (completed: outcome.completed, networkFailed: outcome.networkFailed);
+  }
+
+  bool _isStreamTopicNotifiable(int streamId, TopicName topic) {
+    if (!isTopicVisible(streamId, topic)) return false;
+    if (topicVisibilityPolicy(streamId, topic) == UserTopicVisibilityPolicy.followed) {
+      return true;
+    }
+    final sub = subscriptions[streamId];
+    return sub != null
+      && (sub.pushNotifications ?? userSettings.enableStreamPushNotifications);
+  }
+
+  /// Prefetch conversation context around newly received unread notifiable
+  /// [MessageEvent]s so live events never leave a 1-message island without
+  /// surrounding context offline.
+  Future<void> prefetchNotifiableEventMessages(
+    Iterable<Message> eventMessages, {
+    bool Function()? shouldContinue,
+  }) async {
+    if (_disposed || !dbActive || !connectivityMonitor.hasConnectivity) return;
+    if (shouldContinue != null && !shouldContinue()) return;
+
+    final byKey = <String, ({SendableNarrow narrow, int messageId})>{};
+    for (final message in eventMessages) {
+      if (message.flags.contains(MessageFlag.read)) continue;
+      SendableNarrow? narrow;
+      switch (message) {
+        case DmMessage():
+          final dmNarrow = DmNarrow.ofMessage(message, selfUserId: selfUserId);
+          if (!shouldMuteDmConversation(dmNarrow)) {
+            narrow = dmNarrow;
+          }
+        case StreamMessage():
+          final channel = streams[message.streamId];
+          if (channel == null || !selfHasContentAccess(channel)) continue;
+          final isMentionOrAlert = message.flags.any(
+            (flag) => flag.isMentionFlag || flag == MessageFlag.hasAlertWord);
+          if (isMentionOrAlert || _isStreamTopicNotifiable(message.streamId, message.topic)) {
+            narrow = TopicNarrow.ofMessage(message);
+          }
+      }
+      if (narrow == null) continue;
+      final key = coverageKey(narrow);
+      if (key == null) continue;
+      final prev = byKey[key];
+      if (prev == null || message.id > prev.messageId) {
+        byKey[key] = (narrow: narrow, messageId: message.id);
+      }
+    }
+    if (byKey.isEmpty) return;
+
+    for (final entry in byKey.values) {
+      if (_disposed || !dbActive || !connectivityMonitor.hasConnectivity) return;
+      if (shouldContinue != null && !shouldContinue()) return;
+      if (await _messages.isNotificationAlreadyCovered(entry.narrow, entry.messageId)) {
+        continue;
+      }
+      if (_disposed || !dbActive || !connectivityMonitor.hasConnectivity) return;
+      if (shouldContinue != null && !shouldContinue()) return;
+      final outcome = await _prefetchNotificationMessagesInternal(
+        narrow: entry.narrow,
+        messageId: entry.messageId,
+      );
+      if (outcome.networkFailed) return;
+    }
   }
 
   /// Maximum number of uncovered unread notifiable conversations prefetched on
   /// connect or event-stream recovery.
-  static const int kMaxUnreadNotificationPrefetches = 5;
+  static const int kMaxUnreadNotificationPrefetches = 20;
 
-  static const int _maxUnreadNotificationCandidatesToCheck = 20;
+  static const int _maxUnreadNotificationCandidatesToCheck = 100;
 
   bool _prefetchingUnreadNotifications = false;
 
-  /// Prefetch up to [kMaxUnreadNotificationPrefetches] recent uncovered unread
-  /// DMs, @-mentions, and followed/push-enabled topics so notifications missed
-  /// while poorly connected (or received on iOS) are readable offline.
+  /// Prefetch up to [kMaxUnreadNotificationPrefetches] recent uncovered
+  /// pending/active notifications and unread DMs, @-mentions, and
+  /// followed/push-enabled topics so notifications missed while poorly
+  /// connected (or received on iOS) are readable with context offline.
   Future<void> maybePrefetchUnreadNotifications({
     bool Function()? shouldContinue,
     Future<void>? abortTrigger,
@@ -1444,88 +1668,147 @@ class PerAccountStore extends PerAccountStoreBase with
     if (shouldContinue != null && !shouldContinue()) return;
     if (!connectivityMonitor.hasConnectivity) return;
 
-    final candidates = <({
-      SendableNarrow narrow,
-      int targetMessageId,
-      int sortMessageId,
-    })>[];
+    _prefetchingUnreadNotifications = true;
+    try {
+      final rawCandidates = <({
+        SendableNarrow narrow,
+        int targetMessageId,
+        int sortMessageId,
+        int priority,
+      })>[];
 
-    for (final MapEntry(key: dmNarrow, value: messageIds) in unreads.dms.entries) {
-      if (messageIds.isEmpty || shouldMuteDmConversation(dmNarrow)) continue;
-      final latestId = messageIds.last;
-      candidates.add((
-        narrow: dmNarrow,
-        targetMessageId: latestId,
-        sortMessageId: latestId,
-      ));
-    }
+      for (final pending in _globalStore._pendingNotificationPrefetchesForAccount(accountId)) {
+        rawCandidates.add((
+          narrow: pending.narrow,
+          targetMessageId: pending.messageId,
+          sortMessageId: pending.messageId,
+          priority: 2,
+        ));
+      }
 
-    for (final MapEntry(key: streamId, value: topics) in unreads.streams.entries) {
-      final channel = streams[streamId];
-      if (channel == null || !selfHasContentAccess(channel)) continue;
-      final sub = subscriptions[streamId];
-      for (final MapEntry(key: topic, value: messageIds) in topics.entries) {
-        if (messageIds.isEmpty) continue;
-        int latestMentionIndex = -1;
-        if (unreads.mentions.isNotEmpty) {
-          for (int i = messageIds.length - 1; i >= 0; i--) {
-            if (unreads.mentions.contains(messageIds[i])) {
-              latestMentionIndex = i;
-              break;
-            }
-          }
-        }
-        final isFollowedOrPush = isTopicVisible(streamId, topic)
-          && (topicVisibilityPolicy(streamId, topic) == UserTopicVisibilityPolicy.followed
-              || (sub != null && sub.pushNotifications == true));
-        if (latestMentionIndex != -1) {
-          final mentionId = messageIds[latestMentionIndex];
-          final latestId = messageIds.last;
-          final targetId = (messageIds.length - 1 - latestMentionIndex) < kNotificationPrefetchBefore
-            ? latestId
-            : mentionId;
-          final sortId = isFollowedOrPush ? latestId : mentionId;
-          candidates.add((
-            narrow: TopicNarrow(streamId, topic),
-            targetMessageId: targetId,
-            sortMessageId: sortId,
-          ));
-        } else if (isFollowedOrPush) {
-          final latestId = messageIds.last;
-          candidates.add((
-            narrow: TopicNarrow(streamId, topic),
-            targetMessageId: latestId,
-            sortMessageId: latestId,
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        final activeTargets =
+          await AndroidNotificationDisplayManager.activeNotificationTargetsForAccount(account);
+        if (_disposed || !dbActive || !connectivityMonitor.hasConnectivity) return;
+        if (shouldContinue != null && !shouldContinue()) return;
+        for (final active in activeTargets) {
+          rawCandidates.add((
+            narrow: active.narrow,
+            targetMessageId: active.messageId,
+            sortMessageId: active.messageId,
+            priority: 1,
           ));
         }
       }
-    }
 
-    if (candidates.isEmpty) return;
-    candidates.sort((a, b) => b.sortMessageId.compareTo(a.sortMessageId));
+      for (final MapEntry(key: dmNarrow, value: messageIds) in unreads.dms.entries) {
+        if (messageIds.isEmpty || shouldMuteDmConversation(dmNarrow)) continue;
+        final latestId = messageIds.last;
+        rawCandidates.add((
+          narrow: dmNarrow,
+          targetMessageId: latestId,
+          sortMessageId: latestId,
+          priority: 0,
+        ));
+      }
 
-    _prefetchingUnreadNotifications = true;
-    try {
+      for (final MapEntry(key: streamId, value: topics) in unreads.streams.entries) {
+        final channel = streams[streamId];
+        if (channel == null || !selfHasContentAccess(channel)) continue;
+        for (final MapEntry(key: topic, value: messageIds) in topics.entries) {
+          if (messageIds.isEmpty) continue;
+          int latestMentionIndex = -1;
+          if (unreads.mentions.isNotEmpty) {
+            for (int i = messageIds.length - 1; i >= 0; i--) {
+              if (unreads.mentions.contains(messageIds[i])) {
+                latestMentionIndex = i;
+                break;
+              }
+            }
+          }
+          final isFollowedOrPush = _isStreamTopicNotifiable(streamId, topic);
+          if (latestMentionIndex != -1) {
+            final mentionId = messageIds[latestMentionIndex];
+            final latestId = messageIds.last;
+            final targetId = (messageIds.length - 1 - latestMentionIndex) < kNotificationPrefetchBefore
+              ? latestId
+              : mentionId;
+            final sortId = isFollowedOrPush ? latestId : mentionId;
+            rawCandidates.add((
+              narrow: TopicNarrow(streamId, topic),
+              targetMessageId: targetId,
+              sortMessageId: sortId,
+              priority: 0,
+            ));
+          } else if (isFollowedOrPush) {
+            final latestId = messageIds.last;
+            rawCandidates.add((
+              narrow: TopicNarrow(streamId, topic),
+              targetMessageId: latestId,
+              sortMessageId: latestId,
+              priority: 0,
+            ));
+          }
+        }
+      }
+
+      if (rawCandidates.isEmpty) return;
+      rawCandidates.sort((a, b) {
+        final byPriority = b.priority.compareTo(a.priority);
+        if (byPriority != 0) return byPriority;
+        return b.sortMessageId.compareTo(a.sortMessageId);
+      });
+
+      final candidates = <({
+        String key,
+        SendableNarrow narrow,
+        int targetMessageId,
+      })>[];
+      final acceptedTargetsByKey = <String, List<int>>{};
+      for (final c in rawCandidates) {
+        final key = coverageKey(c.narrow);
+        if (key == null) continue;
+        final existingTargets = acceptedTargetsByKey[key];
+        if (existingTargets != null && existingTargets.any((t) =>
+              t >= c.targetMessageId
+              && (t - c.targetMessageId) < kNotificationPrefetchBefore)) {
+          continue;
+        }
+        (acceptedTargetsByKey[key] ??= []).add(c.targetMessageId);
+        candidates.add((
+          key: key,
+          narrow: c.narrow,
+          targetMessageId: c.targetMessageId,
+        ));
+      }
+
+      int checkedCandidates = 0;
       int attemptedFetches = 0;
-      for (final candidate in candidates.take(_maxUnreadNotificationCandidatesToCheck)) {
+      for (final candidate in candidates) {
+        if (checkedCandidates >= _maxUnreadNotificationCandidatesToCheck) return;
         if (_disposed || !dbActive || !connectivityMonitor.hasConnectivity) return;
         if (shouldContinue != null && !shouldContinue()) return;
+        checkedCandidates++;
         if (await _messages.isNotificationAlreadyCovered(
               candidate.narrow, candidate.targetMessageId)) {
+          _globalStore._clearPendingNotificationPrefetch(
+            accountId, candidate.key, candidate.targetMessageId);
           continue;
         }
         if (_disposed || !dbActive || !connectivityMonitor.hasConnectivity) return;
         if (shouldContinue != null && !shouldContinue()) return;
         attemptedFetches++;
-        await prefetchNotificationMessages(
+        final outcome = await _prefetchNotificationMessagesInternal(
           narrow: candidate.narrow,
           messageId: candidate.targetMessageId,
           abortTrigger: abortTrigger,
         );
         if (_disposed || !dbActive) return;
         if (shouldContinue != null && !shouldContinue()) return;
-        if (!await _messages.isNotificationAlreadyCovered(
-              candidate.narrow, candidate.targetMessageId)) {
+        if (outcome.completed) {
+          _globalStore._clearPendingNotificationPrefetch(
+            accountId, candidate.key, candidate.targetMessageId);
+        } else if (outcome.networkFailed) {
           // Stop early if the network prefetch failed (e.g. connection dropped).
           return;
         }
@@ -1748,6 +2031,10 @@ class PerAccountStore extends PerAccountStoreBase with
             userSettings.webInboxShowChannelFolders = event.value as bool;
           case UserSettingName.presenceEnabled:
             userSettings.presenceEnabled            = event.value as bool;
+          case UserSettingName.enableStreamPushNotifications:
+            userSettings.enableStreamPushNotifications = event.value as bool;
+          case UserSettingName.enableFollowedTopicPushNotifications:
+            userSettings.enableFollowedTopicPushNotifications = event.value as bool;
         }
         notifyListeners();
 
@@ -3180,6 +3467,17 @@ class UpdateMachine {
         }
         if (wasRecoveringOrUnconfirmed) {
           unawaited(maybePrefetchUnreadNotifications());
+        } else if (debugEnablePrefetchUnreadNotifications && events.isNotEmpty) {
+          final eventMessages = [
+            for (final event in events)
+              if (event is MessageEvent) event.message,
+          ];
+          if (eventMessages.isNotEmpty) {
+            unawaited(store.prefetchNotifiableEventMessages(
+              eventMessages,
+              shouldContinue: () => !_disposed,
+            ));
+          }
         }
       }
     } catch (e, stackTrace) {
@@ -3401,6 +3699,11 @@ class UpdateMachine {
   /// so that polling retries promptly.
   void _handleConnectivityRetrySignal(void _) {
     assert(!_disposed); // The subscription is canceled in [dispose].
+    if (_connectivityMonitor.hasConnectivity
+        && !_eventQueueUnconfirmed
+        && !store.isRecoveringEventStream) {
+      unawaited(maybePrefetchUnreadNotifications());
+    }
     if (_pollConnectivityCount == _connectivityMonitor.updateCount) {
       // The current request started after the network change;
       // the change is no evidence against it.

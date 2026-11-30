@@ -270,6 +270,8 @@ class UserSettingsUpdateEvent extends Event {
         return Emojiset.fromRawString(value as String);
       case UserSettingName.webInboxShowChannelFolders:
       case UserSettingName.presenceEnabled:
+      case UserSettingName.enableStreamPushNotifications:
+      case UserSettingName.enableFollowedTopicPushNotifications:
         return value as bool;
       case null:
         return null;

@@ -1062,5 +1062,324 @@ void main() {
 
         store.dispose();
       }));
+
+    test('historyLimited unread topic does not abort subsequent followed/global-push prefetches or repeat fetches', () =>
+      awaitFakeAsync(initialTime: baseTime, (async) async {
+        UpdateMachine.debugEnableFetchEmojiData = false;
+        addTearDown(() => UpdateMachine.debugEnableFetchEmojiData = true);
+        UpdateMachine.debugEnablePrefetchUnreadNotifications = true;
+        Presence.debugEnable = false;
+        addTearDown(() => Presence.debugEnable = true);
+
+        final privateTeam = eg.stream(
+          streamId: 20,
+          name: 'private-team',
+          inviteOnly: true,
+          historyPublicToSubscribers: false,
+        );
+        final edible = eg.stream(streamId: 21, name: 'edible');
+        final announcements = eg.stream(streamId: 22, name: 'announcements');
+
+        final global = eg.globalStore();
+        addTearDown(() async {
+          await global.backend.closeMessageDb();
+          global.dispose();
+        });
+        await global.settings.setBool(BoolGlobalSetting.messageDatabase, true);
+        await global.insertAccount(eg.selfAccount.toCompanion(false));
+        global.useCachedApiConnections = true;
+        final conn = global.apiConnectionFromAccount(eg.selfAccount) as FakeApiConnection;
+
+        final privCtx = eg.streamMessage(id: 399, stream: privateTeam, topic: 'standup', content: '<p>Joined</p>');
+        final privMsg = eg.streamMessage(
+          id: 400,
+          stream: privateTeam,
+          topic: 'standup',
+          content: '<p>@self welcome</p>',
+          flags: [MessageFlag.mentioned],
+        );
+        final opsCtx = eg.streamMessage(id: 349, stream: edible, topic: 'ops', content: '<p>Pool ready</p>');
+        final opsMsg = eg.streamMessage(id: 350, stream: edible, topic: 'ops', content: '<p>Deploying runner</p>');
+        final annCtx = eg.streamMessage(id: 309, stream: announcements, topic: 'release', content: '<p>RC1</p>');
+        final annMsg = eg.streamMessage(id: 310, stream: announcements, topic: 'release', content: '<p>Shipped</p>');
+
+        final snap = eg.initialSnapshot(
+          queueId: 'q1',
+          lastEventId: 10,
+          maxMessageId: 400,
+          userSettings: eg.userSettings(enableStreamPushNotifications: true),
+          realmUsers: [eg.selfUser, eg.otherUser],
+          streams: [privateTeam, edible, announcements],
+          subscriptions: [
+            eg.subscription(privateTeam, pushNotifications: false),
+            eg.subscription(edible, pushNotifications: false),
+            // Inherits global enableStreamPushNotifications = true (pushNotifications == null).
+            eg.subscription(announcements)..pushNotifications = null,
+          ],
+          userTopics: [
+            eg.userTopicItem(edible, 'ops', UserTopicVisibilityPolicy.followed),
+          ],
+          unreadMsgs: eg.unreadMsgs(
+            channels: [
+              UnreadChannelSnapshot(streamId: privateTeam.streamId, topic: TopicName('standup'), unreadMessageIds: [400]),
+              UnreadChannelSnapshot(streamId: edible.streamId, topic: TopicName('ops'), unreadMessageIds: [350]),
+              UnreadChannelSnapshot(streamId: announcements.streamId, topic: TopicName('release'), unreadMessageIds: [310]),
+            ],
+            mentions: [400],
+          ),
+        );
+
+        conn.prepare(json: _snapshotToJson(snap));
+        conn.prepare(
+          delay: const Duration(seconds: 30),
+          json: {'result': 'success', 'msg': '', 'events': <Object>[], 'queue_id': 'q1'},
+        );
+        // 400 is in a protected-history channel: historyLimited: true with <50 messages!
+        conn.prepare(json: eg.newestGetMessagesResult(
+          foundOldest: true,
+          historyLimited: true,
+          messages: [privCtx, privMsg],
+        ).toJson()..['anchor'] = 400);
+        // Followed topic #edible > ops (350) and global-push-inherited #announcements > release (310) MUST still be prefetched!
+        conn.prepare(json: eg.newestGetMessagesResult(foundOldest: true, messages: [opsCtx, opsMsg]).toJson()..['anchor'] = 350);
+        conn.prepare(json: eg.newestGetMessagesResult(foundOldest: true, messages: [annCtx, annMsg]).toJson()..['anchor'] = 310);
+
+        final um = await UpdateMachine.load(global, eg.selfAccount.id, allowPersisted: false);
+        um.debugPauseLoop();
+        async.elapse(const Duration(milliseconds: 50));
+        final writer = global.backend.messageDbWriterForAccount(eg.selfAccount.id);
+        await writer.drainForTesting();
+        async.elapse(Duration.zero);
+
+        final store = um.store;
+        check(conn.takeRequests()).length.equals(5);
+
+        final opsWin = await store.localWindowAsync(
+          TopicNarrow(edible.streamId, TopicName('ops')),
+          const NumericAnchor(350),
+          50,
+          20,
+          afterFailure: true,
+        );
+        check(opsWin).isNotNull();
+        check(opsWin!.messages.map((m) => m.id)).deepEquals([349, 350]);
+
+        final annWin = await store.localWindowAsync(
+          TopicNarrow(announcements.streamId, TopicName('release')),
+          const NumericAnchor(310),
+          50,
+          20,
+          afterFailure: true,
+        );
+        check(annWin).isNotNull();
+        check(annWin!.messages.map((m) => m.id)).deepEquals([309, 310]);
+
+        // Re-running maybePrefetchUnreadNotifications does NOT re-fetch the historyLimited topic!
+        await um.maybePrefetchUnreadNotifications();
+        check(conn.takeRequests()).isEmpty();
+
+        store.dispose();
+      }));
+
+    test('live MessageEvent in followed topic prefetches context so offline open never shows a 1-message island', () =>
+      awaitFakeAsync(initialTime: baseTime, (async) async {
+        UpdateMachine.debugEnableFetchEmojiData = false;
+        addTearDown(() => UpdateMachine.debugEnableFetchEmojiData = true);
+        UpdateMachine.debugEnablePrefetchUnreadNotifications = true;
+        Presence.debugEnable = false;
+        addTearDown(() => Presence.debugEnable = true);
+
+        final edible = eg.stream(streamId: 21, name: 'edible');
+        final global = eg.globalStore();
+        addTearDown(() async {
+          await global.backend.closeMessageDb();
+          global.dispose();
+        });
+        await global.settings.setBool(BoolGlobalSetting.messageDatabase, true);
+        await global.insertAccount(eg.selfAccount.toCompanion(false));
+        global.useCachedApiConnections = true;
+        final conn = global.apiConnectionFromAccount(eg.selfAccount) as FakeApiConnection;
+
+        final snap = eg.initialSnapshot(
+          queueId: 'q1',
+          lastEventId: 10,
+          maxMessageId: 499,
+          realmUsers: [eg.selfUser, eg.otherUser],
+          streams: [edible],
+          subscriptions: [eg.subscription(edible)],
+          userTopics: [
+            eg.userTopicItem(edible, 'ops', UserTopicVisibilityPolicy.followed),
+          ],
+        );
+
+        final ctx1 = eg.streamMessage(id: 498, stream: edible, topic: 'ops', content: '<p>Context 1</p>');
+        final ctx2 = eg.streamMessage(id: 499, stream: edible, topic: 'ops', content: '<p>Context 2</p>');
+        final liveMsg1 = eg.streamMessage(id: 500, stream: edible, topic: 'ops', content: '<p>New followed message</p>');
+        final liveMsg2 = eg.streamMessage(id: 501, stream: edible, topic: 'ops', content: '<p>Follow-up</p>');
+
+        conn.prepare(json: _snapshotToJson(snap));
+        // Poll 1 delivers liveMsg1 (500), triggering context prefetch [498, 499, 500].
+        conn.prepare(json: {
+          'result': 'success',
+          'msg': '',
+          'events': [eg.messageEvent(liveMsg1).toJson()],
+          'queue_id': 'q1',
+        });
+        // Poll 2 delivers liveMsg2 (501); since 498..500 reached oldest, NO second getMessages is needed!
+        conn.prepare(
+          delay: const Duration(milliseconds: 100),
+          json: {
+            'result': 'success',
+            'msg': '',
+            'events': [eg.messageEvent(liveMsg2).toJson()],
+            'queue_id': 'q1',
+          },
+        );
+        // Context prefetch for 500:
+        conn.prepare(json: eg.newestGetMessagesResult(
+          foundOldest: true,
+          messages: [ctx1, ctx2, liveMsg1],
+        ).toJson()..['anchor'] = 500);
+        // Poll 3 parked:
+        conn.prepare(
+          delay: const Duration(seconds: 30),
+          json: {'result': 'success', 'msg': '', 'events': <Object>[], 'queue_id': 'q1'},
+        );
+
+        final um = await UpdateMachine.load(global, eg.selfAccount.id, allowPersisted: false);
+        async.elapse(const Duration(milliseconds: 200));
+        um.debugPauseLoop();
+        final writer = global.backend.messageDbWriterForAccount(eg.selfAccount.id);
+        await writer.drainForTesting();
+        async.elapse(Duration.zero);
+
+        final store = um.store;
+        // Simulate going offline and opening #edible > ops at message 500:
+        conn.clearPreparedResponses();
+        conn.prepare(httpException: const SocketException('offline'));
+        final view = MessageListView.init(
+          store: store,
+          narrow: TopicNarrow(edible.streamId, TopicName('ops')),
+          anchor: const NumericAnchor(500),
+        );
+        unawaited(view.fetchInitial());
+        async.elapse(Duration.zero);
+        check(view.fetched).isTrue();
+        check(view.anchorFallback).isFalse();
+        check(view.messages.map((m) => m.id)).deepEquals([498, 499, 500, 501]);
+
+        view.dispose();
+        store.dispose();
+      }));
+
+    test('background push waking process during BAD_EVENT_QUEUE_ID reload retries on new store, and active Android notifications recover on reconnect', () =>
+      runWithAvatarHttp(() => awaitFakeAsync(initialTime: baseTime, (async) async {
+        setupNotifTestEnvironment();
+        UpdateMachine.debugEnablePrefetchUnreadNotifications = true;
+        Presence.debugEnable = false;
+        addTearDown(() => Presence.debugEnable = true);
+
+        final edible = eg.stream(streamId: 21, name: 'edible');
+        final backend = TestGlobalStoreBackend();
+        addTearDown(backend.closeMessageDb);
+
+        final global = await createConfiguredStore(
+          backend: backend,
+          messageDatabase: true,
+        );
+        testBinding.customGlobalStore = global;
+        await NotificationService.instance.start();
+
+        // Load initial PerAccountStore + UpdateMachine (simulating app running before sleep).
+        final snap1 = eg.initialSnapshot(
+          queueId: 'q-expired',
+          lastEventId: 10,
+          maxMessageId: 590,
+          realmUsers: [eg.selfUser, eg.otherUser],
+          streams: [edible],
+          subscriptions: [eg.subscription(edible)],
+        );
+        global.prepareRegisterQueueResponse = (conn) => conn.prepare(json: _snapshotToJson(snap1));
+        final oldStore = await global.perAccount(eg.selfAccount.id);
+        async.elapse(Duration.zero);
+        await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
+        async.elapse(Duration.zero);
+        final initConn = oldStore.connection as FakeApiConnection;
+        initConn.clearPreparedResponses();
+
+        // oldStore's getMessages takes 100ms, so oldStore.dispose() during _reloadPerAccount aborts/supersedes it!
+        initConn.prepare(
+          delay: const Duration(milliseconds: 100),
+          httpException: const SocketException('aborted by store replacement'),
+        );
+
+        final ctxMsg = eg.streamMessage(id: 599, stream: edible, topic: 'ops', content: '<p>Prior context</p>');
+        final notifMsg = eg.streamMessage(id: 600, stream: edible, topic: 'ops', content: '<p>Urgent ops update</p>');
+
+        // Prepare replacement store load (allowPersisted: false) triggered by _reloadPerAccount!
+        // Even if message 600 was already marked read on desktop (unreadMsgs empty!),
+        // both the pending prefetch handoff AND active Android shade notification cover it!
+        final snap2 = eg.initialSnapshot(
+          queueId: 'q-fresh',
+          lastEventId: 20,
+          maxMessageId: 600,
+          realmUsers: [eg.selfUser, eg.otherUser],
+          streams: [edible],
+          subscriptions: [eg.subscription(edible)],
+        );
+        global.prepareRegisterQueueResponse = (conn) {
+          conn.prepare(
+            delay: const Duration(milliseconds: 50),
+            json: _snapshotToJson(snap2),
+          );
+          unawaited(Future.microtask(() {
+            conn.prepare(json: eg.newestGetMessagesResult(
+              foundOldest: true,
+              messages: [ctxMsg, notifMsg],
+            ).toJson()..['anchor'] = 600);
+          }));
+        };
+
+        final fcm = await _encodeFcmForStore(
+          global,
+          notifPayloadNewMessage(notifMsg, streamName: edible.name),
+        );
+        testBinding.firebaseMessaging.onMessage.add(fcm);
+        async.flushMicrotasks();
+
+        // Simulate poll waking and receiving BAD_EVENT_QUEUE_ID while notification prefetch is in flight on oldStore!
+        oldStore.updateMachine!
+          ..debugPrepareLoopError(eg.apiExceptionBadEventQueueId())
+          ..debugAdvanceLoop();
+
+        async.elapse(const Duration(milliseconds: 100));
+        await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
+        async.elapse(const Duration(milliseconds: 200));
+        await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
+        async.elapse(Duration.zero);
+        final reloadedStore = global.perAccountSync(eg.selfAccount.id)!;
+        check(identical(reloadedStore, oldStore)).isFalse();
+        await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
+        async.elapse(Duration.zero);
+
+        // Verify offline open at NumericAnchor(600) has BOTH 599 (context) and 600 (notified message)!
+        final reloadConn = reloadedStore.connection as FakeApiConnection;
+        reloadConn.clearPreparedResponses();
+        reloadConn.prepare(httpException: const SocketException('offline'));
+        final view = MessageListView.init(
+          store: reloadedStore,
+          narrow: TopicNarrow(edible.streamId, TopicName('ops')),
+          anchor: const NumericAnchor(600),
+        );
+        unawaited(view.fetchInitial());
+        async.elapse(Duration.zero);
+        check(view.fetched).isTrue();
+        check(view.anchorFallback).isFalse();
+        check(view.messages.map((m) => m.id)).deepEquals([599, 600]);
+
+        view.dispose();
+        testBinding.customGlobalStore = null;
+        global.dispose();
+      })));
   });
 }

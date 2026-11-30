@@ -1436,6 +1436,8 @@ UserSettings userSettings({
   Emojiset? emojiset,
   bool? webInboxShowChannelFolders,
   bool? presenceEnabled,
+  bool? enableStreamPushNotifications,
+  bool? enableFollowedTopicPushNotifications,
 }) {
   return UserSettings(
     twentyFourHourTime: twentyFourHourTime ?? TwentyFourHourTimeMode.twelveHour,
@@ -1444,6 +1446,8 @@ UserSettings userSettings({
     emojiset: emojiset ?? Emojiset.google,
     webInboxShowChannelFolders: webInboxShowChannelFolders ?? true,
     presenceEnabled: presenceEnabled ?? true,
+    enableStreamPushNotifications: enableStreamPushNotifications ?? false,
+    enableFollowedTopicPushNotifications: enableFollowedTopicPushNotifications ?? true,
   );
 }
 const _userSettings = userSettings;

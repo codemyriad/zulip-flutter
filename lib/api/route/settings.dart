@@ -23,6 +23,8 @@ Future<void> updateSettings(ApiConnection connection, {
         value = RawParameter((valueRaw as Emojiset).toJson());
       case UserSettingName.webInboxShowChannelFolders:
       case UserSettingName.presenceEnabled:
+      case UserSettingName.enableStreamPushNotifications:
+      case UserSettingName.enableFollowedTopicPushNotifications:
         value = valueRaw as bool;
     }
     params[name.toJson()] = value;

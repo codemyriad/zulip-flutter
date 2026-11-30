@@ -31,7 +31,7 @@ class NotificationService {
 
   static const _kPrefetchPortName = 'zulip_notification_prefetch_main_v1';
   static const _prefetchAckTimeout = Duration(milliseconds: 2500);
-  static const _prefetchTimeout = Duration(seconds: 8);
+  static const _prefetchTimeout = Duration(seconds: 15);
 
   static bool _isMainIsolate = false;
   @visibleForTesting
@@ -339,7 +339,14 @@ class NotificationService {
     final displayFuture = AndroidNotificationDisplayManager.onNotifPayload(data, account);
     if (data is NotifPayloadNewMessage) {
       final prefetchFuture = _prefetchMessagesForNotification(data, account);
-      await Future.wait([displayFuture, prefetchFuture]);
+      final (firstMessageId, _) = await (displayFuture, prefetchFuture).wait;
+      if (firstMessageId != null && firstMessageId != data.messageId) {
+        await _prefetchMessagesForNotification(
+          data,
+          account,
+          messageIdOverride: firstMessageId,
+        );
+      }
     } else {
       await displayFuture;
     }
@@ -356,8 +363,10 @@ class NotificationService {
 
   static Future<void> _prefetchMessagesForNotification(
     NotifPayloadNewMessage data,
-    Account account,
-  ) async {
+    Account account, {
+    int? messageIdOverride,
+  }) async {
+    final targetMessageId = messageIdOverride ?? data.messageId;
     try {
       final globalStore = await ZulipBinding.instance.getGlobalStore();
       if (!globalStore.settings.getBool(BoolGlobalSetting.messageDatabase)) {
@@ -372,7 +381,12 @@ class NotificationService {
           // in-memory store. If it fails to acknowledge (for example, after
           // MainActivity was destroyed while the OS process stayed cached),
           // fall back to an unloaded DB prefetch below.
-          final handled = await forwardPrefetchToPort(mainPort, data, account);
+          final handled = await forwardPrefetchToPort(
+            mainPort,
+            data,
+            account,
+            messageIdOverride: targetMessageId,
+          );
           if (handled) return;
           unresponsiveMainPort = mainPort;
         }
@@ -397,7 +411,7 @@ class NotificationService {
       await globalStore.prefetchNotificationMessages(
         currentAccount,
         narrow: _narrowFromNotifPayload(data),
-        messageId: data.messageId,
+        messageId: targetMessageId,
         abortTrigger: abortCompleter.future,
         externalCanProceedUnloaded: canProceedInBackground,
       ).timeout(_prefetchTimeout, onTimeout: () {
@@ -410,7 +424,12 @@ class NotificationService {
       if (handedOffToMain && !timedOut) {
         final mainPort = IsolateNameServer.lookupPortByName(_kPrefetchPortName);
         if (mainPort != null) {
-          await forwardPrefetchToPort(mainPort, data, account);
+          await forwardPrefetchToPort(
+            mainPort,
+            data,
+            account,
+            messageIdOverride: targetMessageId,
+          );
         }
       }
     } catch (e, st) {
@@ -429,9 +448,11 @@ class NotificationService {
     SendPort mainPort,
     NotifPayloadNewMessage data,
     Account account, {
+    int? messageIdOverride,
     Duration ackTimeout = _prefetchAckTimeout,
     Duration doneTimeout = _prefetchTimeout,
   }) async {
+    final targetMessageId = messageIdOverride ?? data.messageId;
     final replyPort = ReceivePort();
     final iterator = StreamIterator<Object?>(replyPort);
     var acknowledged = false;
@@ -443,7 +464,7 @@ class NotificationService {
           'topic': topic.apiName,
           'allRecipientIds': null,
           'selfUserId': data.userId,
-          'messageId': data.messageId,
+          'messageId': targetMessageId,
           'replyPort': replyPort.sendPort,
         },
         NotifPayloadDmRecipient(:final allRecipientIds) => {
@@ -452,7 +473,7 @@ class NotificationService {
           'topic': null,
           'allRecipientIds': List<int>.of(allRecipientIds),
           'selfUserId': data.userId,
-          'messageId': data.messageId,
+          'messageId': targetMessageId,
           'replyPort': replyPort.sendPort,
         },
       };
