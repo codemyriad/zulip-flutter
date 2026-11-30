@@ -5,6 +5,8 @@ import 'package:collection/collection.dart';
 import 'package:drift/drift.dart' as drift;
 import 'package:flutter/foundation.dart';
 
+import '../api/backoff.dart';
+import '../api/exception.dart';
 import '../api/model/events.dart';
 import '../api/model/model.dart';
 import '../api/route/account.dart';
@@ -49,6 +51,31 @@ class PushDeviceManager extends PerAccountStoreBase {
   }
 
   bool _disposed = false;
+  StreamSubscription<void>? _retrySignalSubscription;
+  Completer<void>? _backoffWake;
+  int _registerTokenGeneration = 0;
+
+  void _wakeBackoff() {
+    final wake = _backoffWake;
+    _backoffWake = null;
+    if (wake != null && !wake.isCompleted) {
+      wake.complete();
+    }
+  }
+
+  Future<bool> _waitForRetry(BackoffMachine backoffMachine) async {
+    _retrySignalSubscription ??= connectivityMonitor.retrySignals.listen((_) {
+      if (!_disposed && connectivityMonitor.hasConnectivity) {
+        _wakeBackoff();
+      }
+    });
+    final wake = _backoffWake = Completer<void>();
+    await backoffMachine.wait(abortTrigger: wake.future);
+    if (identical(_backoffWake, wake)) {
+      _backoffWake = null;
+    }
+    return wake.isCompleted;
+  }
 
   /// Cleans up resources and tells the instance not to make new API requests.
   ///
@@ -57,7 +84,10 @@ class PushDeviceManager extends PerAccountStoreBase {
   void dispose() {
     assert(!_disposed);
     NotificationService.instance.token.removeListener(_registerToken);
+    _retrySignalSubscription?.cancel();
+    _retrySignalSubscription = null;
     _disposed = true;
+    _wakeBackoff();
   }
 
   /// Like [InitialSnapshot.devices], but updated with events.
@@ -148,8 +178,26 @@ class PushDeviceManager extends PerAccountStoreBase {
       // (We'll need this logic here for as long as clients may be upgrading
       // from either old clients, or old servers, that lack this feature.
       // After that, we could set account.deviceId at login time instead.)
-      final result = await registerClientDevice(connection);
-      if (_disposed) return;
+      BackoffMachine? backoffMachine;
+      RegisterClientDeviceResult? result;
+      while (!_disposed) {
+        try {
+          result = await registerClientDevice(connection);
+          break;
+        } catch (e) {
+          if (_disposed) return;
+          if (!isRetryableRequestError(e)) {
+            assert(debugLog('registerClientDevice failed permanently: $e'));
+            _debugRegisterTokenCompleted?.complete();
+            return;
+          }
+          assert(debugLog('registerClientDevice failed transiently: $e; retrying…'));
+          final wokeEarly = await _waitForRetry(backoffMachine ??= BackoffMachine());
+          if (_disposed) return;
+          if (wokeEarly) backoffMachine = null;
+        }
+      }
+      if (_disposed || result == null) return;
       await updateAccount(AccountsCompanion(
         deviceId: drift.Value(result.deviceId)));
       if (_disposed) return;
@@ -211,85 +259,101 @@ class PushDeviceManager extends PerAccountStoreBase {
   }
 
   Future<void> _registerToken() async {
+    if (_disposed) return;
     if (!_e2eeAvailable) {
       return _legacyRegisterToken();
     }
 
     assert(account.deviceId != null);
+    final gen = ++_registerTokenGeneration;
+    _wakeBackoff();
+    BackoffMachine? backoffMachine;
 
-    final token = NotificationService.instance.token.value;
-    if (token == null) {
-      // Nothing to register.
-      // (We'll show the user a warning; see [pushRegistrationStatus].)
-      return;
-    }
-
-    final now = ZulipBinding.instance.utcNow();
-    final timestamp = now.millisecondsSinceEpoch ~/ 1000;
-
-    // A push key should already exist, thanks to _maybeRotatePushKeys.
-    final latestPushKey = pushKeys.latestPushKey!;
-
-    final tokenId = NotificationService.computeTokenId(token);
-
-    final fromServer = thisDevice;
-
-    RegisterPushDeviceKey? keyArgs;
-    if (fromServer == null
-        || fromServer.pushKeyId != latestPushKey.pushKeyId) {
-      keyArgs = RegisterPushDeviceKey(pushKeyId: latestPushKey.pushKeyId,
-        pushKey: base64Encode(latestPushKey.pushKey));
-    }
-
-    RegisterPushDeviceToken? tokenArgs;
-    if (fromServer == null
-        || fromServer.pushRegistrationErrorCode != null
-        || (fromServer.pendingPushTokenId ?? fromServer.pushTokenId)
-           != tokenId
-        // This case should be impossible: if pendingPushTokenId or pushTokenId
-        // is non-null, then so should the timestamp be.
-        || fromServer.pushTokenLastUpdatedTimestamp == null
-        || now.difference(dateTimeFromTimestamp(
-             fromServer.pushTokenLastUpdatedTimestamp!))
-           >= _tokenRepeatInterval) {
-      final tokenKind = switch (defaultTargetPlatform) {
-        TargetPlatform.android => PushTokenKind.fcm,
-        TargetPlatform.iOS => PushTokenKind.apns,
-        _ => throw StateError('unexpected platform: $defaultTargetPlatform'),
-      };
-
-      String? iosAppId;
-      if (defaultTargetPlatform == TargetPlatform.iOS) {
-        final packageInfo = await ZulipBinding.instance.packageInfo;
-        iosAppId = packageInfo!.packageName;
+    while (!_disposed && _registerTokenGeneration == gen) {
+      final token = NotificationService.instance.token.value;
+      if (token == null) {
+        // Nothing to register.
+        // (We'll show the user a warning; see [pushRegistrationStatus].)
+        return;
       }
-      final pushRegistration = PushRegistration(
-        iosAppId: iosAppId,
-        tokenKind: tokenKind,
-        token: token,
-        timestamp: timestamp);
-      final encryptedPushRegistration = await _encryptToBouncer(
-        bouncerPublicKey, jsonEncode(pushRegistration));
 
-      tokenArgs = RegisterPushDeviceToken(
-        tokenKind: tokenKind,
-        tokenId: tokenId,
-        bouncerPublicKey: base64Encode(bouncerPublicKey),
-        encryptedPushRegistration: base64Encode(encryptedPushRegistration),
-      );
-    }
+      final now = ZulipBinding.instance.utcNow();
+      final timestamp = now.millisecondsSinceEpoch ~/ 1000;
 
-    if (keyArgs == null && tokenArgs == null) {
-      // The server is already up to date with our data.
-      return;
-    }
+      // A push key should already exist, thanks to _maybeRotatePushKeys.
+      final latestPushKey = pushKeys.latestPushKey!;
 
-    try {
-      await registerPushDevice(connection,
-        deviceId: account.deviceId!, key: keyArgs, token: tokenArgs);
-      assert(debugLog('registerPushDevice: success'));
-    } catch (e) {
-      // TODO(#1764) handle errors
+      final tokenId = NotificationService.computeTokenId(token);
+
+      final fromServer = thisDevice;
+
+      RegisterPushDeviceKey? keyArgs;
+      if (fromServer == null
+          || fromServer.pushKeyId != latestPushKey.pushKeyId) {
+        keyArgs = RegisterPushDeviceKey(pushKeyId: latestPushKey.pushKeyId,
+          pushKey: base64Encode(latestPushKey.pushKey));
+      }
+
+      RegisterPushDeviceToken? tokenArgs;
+      if (fromServer == null
+          || fromServer.pushRegistrationErrorCode != null
+          || (fromServer.pendingPushTokenId ?? fromServer.pushTokenId)
+             != tokenId
+          // This case should be impossible: if pendingPushTokenId or pushTokenId
+          // is non-null, then so should the timestamp be.
+          || fromServer.pushTokenLastUpdatedTimestamp == null
+          || now.difference(dateTimeFromTimestamp(
+               fromServer.pushTokenLastUpdatedTimestamp!))
+             >= _tokenRepeatInterval) {
+        final tokenKind = switch (defaultTargetPlatform) {
+          TargetPlatform.android => PushTokenKind.fcm,
+          TargetPlatform.iOS => PushTokenKind.apns,
+          _ => throw StateError('unexpected platform: $defaultTargetPlatform'),
+        };
+
+        String? iosAppId;
+        if (defaultTargetPlatform == TargetPlatform.iOS) {
+          final packageInfo = await ZulipBinding.instance.packageInfo;
+          if (_disposed || _registerTokenGeneration != gen) return;
+          iosAppId = packageInfo!.packageName;
+        }
+        final pushRegistration = PushRegistration(
+          iosAppId: iosAppId,
+          tokenKind: tokenKind,
+          token: token,
+          timestamp: timestamp);
+        final encryptedPushRegistration = await _encryptToBouncer(
+          bouncerPublicKey, jsonEncode(pushRegistration));
+        if (_disposed || _registerTokenGeneration != gen) return;
+
+        tokenArgs = RegisterPushDeviceToken(
+          tokenKind: tokenKind,
+          tokenId: tokenId,
+          bouncerPublicKey: base64Encode(bouncerPublicKey),
+          encryptedPushRegistration: base64Encode(encryptedPushRegistration),
+        );
+      }
+
+      if (keyArgs == null && tokenArgs == null) {
+        // The server is already up to date with our data.
+        return;
+      }
+
+      try {
+        await registerPushDevice(connection,
+          deviceId: account.deviceId!, key: keyArgs, token: tokenArgs);
+        assert(debugLog('registerPushDevice: success'));
+        return;
+      } catch (e) {
+        // TODO(#1764) surface non-retryable errors to user
+        if (_disposed || _registerTokenGeneration != gen || !isRetryableRequestError(e)) {
+          return;
+        }
+        assert(debugLog('registerPushDevice failed transiently: $e; retrying…'));
+        final wokeEarly = await _waitForRetry(backoffMachine ??= BackoffMachine());
+        if (_disposed || _registerTokenGeneration != gen) return;
+        if (wokeEarly) backoffMachine = null;
+      }
     }
   }
 
@@ -311,28 +375,49 @@ class PushDeviceManager extends PerAccountStoreBase {
 
   Future<void> _legacyRegisterToken() async {
     assert(!_e2eeAvailable);
+    if (_disposed) return;
 
-    final token = NotificationService.instance.token.value;
-    if (token == null) return;
+    final gen = ++_registerTokenGeneration;
+    _wakeBackoff();
+    BackoffMachine? backoffMachine;
 
-    await updateAccount(AccountsCompanion(
-      possibleLegacyPushToken: drift.Value(true)));
+    while (!_disposed && _registerTokenGeneration == gen) {
+      final token = NotificationService.instance.token.value;
+      if (token == null) return;
 
-    switch (defaultTargetPlatform) {
-      case TargetPlatform.android:
-        await addFcmToken(connection, token: token);
+      await updateAccount(AccountsCompanion(
+        possibleLegacyPushToken: drift.Value(true)));
+      if (_disposed || _registerTokenGeneration != gen) return;
 
-      case TargetPlatform.iOS:
-        final packageInfo = await ZulipBinding.instance.packageInfo;
-        await addApnsToken(connection,
-          token: token,
-          appid: packageInfo!.packageName);
+      try {
+        switch (defaultTargetPlatform) {
+          case TargetPlatform.android:
+            await addFcmToken(connection, token: token);
 
-      case TargetPlatform.linux:
-      case TargetPlatform.macOS:
-      case TargetPlatform.windows:
-      case TargetPlatform.fuchsia:
-        assert(false);
+          case TargetPlatform.iOS:
+            final packageInfo = await ZulipBinding.instance.packageInfo;
+            if (_disposed || _registerTokenGeneration != gen) return;
+            await addApnsToken(connection,
+              token: token,
+              appid: packageInfo!.packageName);
+
+          case TargetPlatform.linux:
+          case TargetPlatform.macOS:
+          case TargetPlatform.windows:
+          case TargetPlatform.fuchsia:
+            assert(false);
+        }
+        return;
+      } catch (e) {
+        if (_disposed || _registerTokenGeneration != gen || !isRetryableRequestError(e)) {
+          assert(debugLog('_legacyRegisterToken failed permanently: $e'));
+          return;
+        }
+        assert(debugLog('_legacyRegisterToken failed transiently: $e; retrying…'));
+        final wokeEarly = await _waitForRetry(backoffMachine ??= BackoffMachine());
+        if (_disposed || _registerTokenGeneration != gen) return;
+        if (wokeEarly) backoffMachine = null;
+      }
     }
   }
 }

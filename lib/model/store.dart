@@ -267,6 +267,12 @@ abstract class GlobalStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    for (final store in _perAccountStores.values.toList()) {
+      if (!store.disposed) {
+        store.dispose();
+      }
+    }
+    _perAccountStores.clear();
     settings.removeListener(_handleSettingsChanged);
     _connectivityMonitor?.dispose();
     super.dispose();
@@ -632,7 +638,9 @@ abstract class GlobalStore extends ChangeNotifier {
     assert(_accounts.containsKey(accountId));
     await doUpdateAccount(accountId, data);
     final result = _accounts.update(accountId, (value) => value.copyWithCompanion(data));
-    notifyListeners();
+    if (!_disposed) {
+      notifyListeners();
+    }
     return result;
   }
 
@@ -1579,7 +1587,9 @@ class PerAccountStore extends PerAccountStoreBase with
     typingStatus.dispose();
     typingNotifier.dispose();
     pushDevices.dispose();
-    updateMachine?.dispose();
+    if (updateMachine case final um? when !um._disposed) {
+      um.dispose();
+    }
     if (sendsSettled == null) {
       connection.close();
     } else {

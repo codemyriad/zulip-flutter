@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:checks/checks.dart';
 import 'package:drift/drift.dart' as drift;
@@ -7,9 +8,11 @@ import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:test/scaffolding.dart';
+import 'package:zulip/api/backoff.dart';
 import 'package:zulip/api/core.dart';
 import 'package:zulip/api/model/model.dart';
 import 'package:zulip/api/route/account.dart';
+import 'package:zulip/model/binding.dart';
 import 'package:zulip/model/push_device.dart';
 import 'package:zulip/model/store.dart';
 import 'package:zulip/notifications/receive.dart';
@@ -384,6 +387,30 @@ void main() {
         async.flushMicrotasks();
         await checkLastRequest(key: key, token: otherToken);
       }));
+
+      test('retries registerPushDevice on offline error and wakes on connectivity recovery', () => awaitFakeAsync((async) async {
+        BackoffMachine.debugDuration = const Duration(seconds: 30);
+        addTearDown(() => BackoffMachine.debugDuration = null);
+        await prepareToken(someToken);
+        await prepareStore();
+        store.connectivityMonitor;
+        async.elapse(Duration.zero); // connectivity baseline
+        testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
+        async.elapse(Duration.zero);
+
+        final key = store.pushKeys.latestPushKey!;
+        connection.prepare(httpException: const SocketException('offline'));
+        final unpauseFuture = model.debugUnpauseRegisterToken();
+        async.elapse(Duration.zero);
+        check(connection.takeRequests()).single;
+
+        // Reconnecting wakes backoff immediately and registers the token.
+        connection.prepare(json: {});
+        testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+        async.elapse(Duration.zero);
+        await unpauseFuture;
+        await checkLastRequest(key: key, token: someToken);
+      }));
     });
 
     group('legacy', () {
@@ -485,6 +512,34 @@ void main() {
         connection.prepare(json: {});
         await model.debugUnpauseRegisterToken();
         checkLastRequestApns(token: '012abc', appid: 'com.example.test');
+      }));
+
+      test('legacy registration retries offline error without throwing and stops cleanly on dispose', () => awaitFakeAsync((async) async {
+        BackoffMachine.debugDuration = const Duration(seconds: 10);
+        addTearDown(() => BackoffMachine.debugDuration = null);
+        testBinding.firebaseMessagingInitialToken = '012abc';
+        testBinding.packageInfoResult = eg.packageInfo(packageName: 'com.zulip.flutter');
+        await NotificationService.instance.start();
+
+        await prepareStoreLegacy();
+        connection.prepare(httpException: const SocketException('offline'));
+        final unpauseFuture = model.debugUnpauseRegisterToken();
+        async.elapse(Duration.zero);
+        checkLastRequestFcm(token: '012abc');
+
+        // Retries after backoff and succeeds once online.
+        connection.prepare(json: {});
+        async.elapse(const Duration(seconds: 10));
+        await unpauseFuture;
+        checkLastRequestFcm(token: '012abc');
+
+        // Token change while offline enters backoff and cancels cleanly when disposed.
+        connection.prepare(httpException: const SocketException('offline'));
+        testBinding.firebaseMessaging.setToken('999xyz');
+        async.flushMicrotasks();
+        checkLastRequestFcm(token: '999xyz');
+        await testBinding.globalStore.removeAccount(eg.selfAccount.id);
+        async.flushMicrotasks();
       }));
 
       test('set possibleLegacyPushToken', () => awaitFakeAsync((async) async {
