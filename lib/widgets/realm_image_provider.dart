@@ -212,7 +212,10 @@ class RealmImageProvider extends ImageProvider<RealmImageProvider> {
       final Uint8List bytes;
       final ui.Codec codec;
       try {
-        bytes = await _fetch(chunkEvents);
+        final fetchFuture = _fetch(chunkEvents);
+        bytes = policy == ImageDiskCachePolicy.networkFirst
+          ? await fetchFuture.timeout(const Duration(seconds: 10))
+          : await fetchFuture;
         // A response that doesn't decode, like a captive portal's login page,
         // is a failure to get the image like any other.
         codec = await decode(await ui.ImmutableBuffer.fromUint8List(bytes));

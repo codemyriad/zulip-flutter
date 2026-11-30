@@ -34,7 +34,11 @@ class NotificationService {
   static const _prefetchTimeout = Duration(seconds: 8);
 
   static bool _isMainIsolate = false;
+  @visibleForTesting
+  static set debugIsMainIsolate(bool value) => _isMainIsolate = value;
   static ReceivePort? _mainPrefetchPort;
+  static int _activeBackgroundMessages = 0;
+  static bool _backgroundIsolateInitialized = false;
 
   /// Reset the state of the [NotificationService], for testing.
   ///
@@ -43,6 +47,8 @@ class NotificationService {
   static void debugReset() {
     unregisterMainIsolatePrefetchPort();
     _isMainIsolate = false;
+    _activeBackgroundMessages = 0;
+    _backgroundIsolateInitialized = false;
     instance.token.dispose();
     _instance = null;
     assert(debugBackgroundIsolateIsLive = true);
@@ -229,28 +235,32 @@ class NotificationService {
   //   https://github.com/zulip/zulip-flutter/issues/528#issuecomment-1960646800
   @pragma('vm:entry-point')
   static Future<void> _onBackgroundMessage(FirebaseRemoteMessage message) async {
-    // This callback will run in a separate isolate from the rest of the app.
+    // This callback will run in a separate isolate from the rest of the app,
+    // which is reused across background messages while the service lives.
     // See docs:
     //   https://firebase.flutter.dev/docs/messaging/usage/#background-messages
-    _initBackgroundIsolate();
-
-    assert(debugLog("notif message in background: ${message.data}"));
+    _activeBackgroundMessages++;
     try {
+      await _initBackgroundIsolate();
+      assert(debugLog("notif message in background: ${message.data}"));
       await _onRemoteMessage(message);
     } finally {
-      if (ZulipBinding.instance case final LiveZulipBinding liveBinding) {
-        await liveBinding.closeBackgroundGlobalStore();
+      _activeBackgroundMessages--;
+      if (_activeBackgroundMessages == 0) {
+        if (ZulipBinding.instance case final LiveZulipBinding liveBinding) {
+          await liveBinding.closeBackgroundGlobalStore();
+        }
       }
     }
   }
 
-  static void _initBackgroundIsolate() {
+  static Future<void> _initBackgroundIsolate() async {
     bool isolateIsLive = true;
     assert(() {
       isolateIsLive = debugBackgroundIsolateIsLive;
       return true;
     }());
-    if (!isolateIsLive) {
+    if (!isolateIsLive || _backgroundIsolateInitialized) {
       return;
     }
 
@@ -260,7 +270,8 @@ class NotificationService {
       return true;
     }());
     LiveZulipBinding.ensureInitialized();
-    AndroidNotificationDisplayManager.init(); // TODO call this just once per isolate
+    await AndroidNotificationDisplayManager.init();
+    _backgroundIsolateInitialized = true;
   }
 
   static Future<void> _onRemoteMessage(FirebaseRemoteMessage message) async {
@@ -352,14 +363,18 @@ class NotificationService {
       if (!globalStore.settings.getBool(BoolGlobalSetting.messageDatabase)) {
         return;
       }
+      SendPort? unresponsiveMainPort;
       if (!_isMainIsolate) {
         final mainPort = IsolateNameServer.lookupPortByName(_kPrefetchPortName);
         if (mainPort != null) {
-          // A live main isolate has registered its port; delegate exclusively
+          // If a live main isolate acknowledges ownership, delegate exclusively
           // to it rather than risking cross-isolate writes underneath its
-          // in-memory store.
-          await forwardPrefetchToPort(mainPort, data, account);
-          return;
+          // in-memory store. If it fails to acknowledge (for example, after
+          // MainActivity was destroyed while the OS process stayed cached),
+          // fall back to an unloaded DB prefetch below.
+          final handled = await forwardPrefetchToPort(mainPort, data, account);
+          if (handled) return;
+          unresponsiveMainPort = mainPort;
         }
       }
       final currentAccount = globalStore.getAccount(account.id);
@@ -371,7 +386,8 @@ class NotificationService {
       bool canProceedInBackground() {
         if (timedOut) return false;
         if (_isMainIsolate) return true;
-        if (IsolateNameServer.lookupPortByName(_kPrefetchPortName) != null) {
+        final currentPort = IsolateNameServer.lookupPortByName(_kPrefetchPortName);
+        if (currentPort != null && currentPort != unresponsiveMainPort) {
           handedOffToMain = true;
           return false;
         }
