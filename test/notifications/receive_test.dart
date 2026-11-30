@@ -779,5 +779,167 @@ void main() {
           check(testBinding.androidNotificationHost.takeNotifyCalls()).length.equals(2);
         }, () => stalledClient);
       }));
+
+    test('background notification for newly created private channel survives offline cold start and >24h snapshot replacement', () =>
+      runWithAvatarHttp(() => awaitFakeAsync(
+        initialTime: baseTime,
+        flushTimeout: const Duration(days: 3),
+        (async) async {
+        setupNotifTestEnvironment();
+        final general = eg.stream(streamId: 10, name: 'general');
+        final goCassini = eg.stream(
+          streamId: 99,
+          name: 'GoCassini',
+          inviteOnly: true,
+          historyPublicToSubscribers: false,
+        );
+        final backend = TestGlobalStoreBackend();
+        addTearDown(backend.closeMessageDb);
+
+        // Session 1 (Day 0): App runs before #GoCassini exists.
+        final session1Global = await createConfiguredStore(
+          backend: backend,
+          messageDatabase: true,
+        );
+        session1Global.prepareRegisterQueueResponse = (conn) => conn.prepare(
+          json: _snapshotToJson(eg.initialSnapshot(
+            queueId: 'q1',
+            lastEventId: 1,
+            maxMessageId: 100,
+            streams: [general],
+            subscriptions: [eg.subscription(general)],
+          )),
+        );
+        await session1Global.perAccount(eg.selfAccount.id);
+        async.elapse(Duration.zero);
+        await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
+        session1Global.dispose();
+
+        // 2 hours later: #GoCassini > Gadget receives a message and push notification
+        // while the app is terminated.
+        async.elapse(const Duration(hours: 2));
+        final bgGlobal = await createConfiguredStore(
+          backend: backend,
+          messageDatabase: true,
+        );
+        testBinding.customGlobalStore = bgGlobal;
+        await NotificationService.instance.start();
+        NotificationService.debugIsMainIsolate = false;
+
+        final m201 = eg.streamMessage(
+          id: 201,
+          stream: goCassini,
+          topic: 'Gadget',
+          content: '<p>Context before mention</p>',
+        );
+        final m202 = eg.streamMessage(
+          id: 202,
+          stream: goCassini,
+          topic: 'Gadget',
+          content: '<p>CassiniOfflineMentionToken</p>',
+          flags: [MessageFlag.mentioned],
+        );
+        final bgConn = bgGlobal.apiConnectionFromAccount(eg.selfAccount) as FakeApiConnection;
+        bgConn.prepare(
+          json: eg.newestGetMessagesResult(
+            foundOldest: true,
+            messages: [m201, m202],
+          ).toJson()..['anchor'] = 202,
+        );
+
+        final fcm = await _encodeFcmForStore(
+          bgGlobal,
+          notifPayloadNewMessage(m202, streamName: goCassini.name),
+        );
+        testBinding.firebaseMessaging.onBackgroundMessage.add(fcm);
+        async.elapse(Duration.zero);
+        await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
+        check(bgConn.takeRequests()).length.equals(1);
+        testBinding.customGlobalStore = null;
+        bgGlobal.dispose();
+
+        // Phase A: Cold-start completely OFFLINE (#GoCassini is not in the persisted snapshot yet!).
+        final offlineGlobal = await createConfiguredStore(
+          backend: backend,
+          messageDatabase: true,
+        );
+        testBinding.customGlobalStore = offlineGlobal;
+        offlineGlobal.expectedLoad = ExpectedLoad.persisted;
+        offlineGlobal.prepareResumedPollResponse = (conn) =>
+          conn.prepare(httpException: const SocketException('offline'));
+        final offlineStore = await offlineGlobal.perAccount(eg.selfAccount.id);
+        final offlineConn = offlineStore.connection as FakeApiConnection;
+        async.elapse(const Duration(milliseconds: 10));
+        offlineConn.takeRequests();
+
+        check(offlineStore.streams[goCassini.streamId]).isNull();
+        offlineConn.clearPreparedResponses();
+        offlineConn.prepare(httpException: const SocketException('offline'));
+        final view1 = MessageListView.init(
+          store: offlineStore,
+          narrow: TopicNarrow(goCassini.streamId, TopicName('Gadget')),
+          anchor: const NumericAnchor(202),
+        );
+        unawaited(view1.fetchInitial());
+        async.elapse(Duration.zero);
+        check(view1.fetched).isTrue();
+        check(view1.messages.map((m) => m.id)).deepEquals([201, 202]);
+
+        final search1 = await offlineStore.searchSavedMessages(
+          query: 'CassiniOfflineMentionToken',
+          limit: 20,
+        );
+        check(search1).isNotNull();
+        check(search1!.messages.map((m) => m.id)).deepEquals([202]);
+        view1.dispose();
+        offlineStore.updateMachine?.dispose();
+        testBinding.customGlobalStore = null;
+        offlineGlobal.dispose();
+
+        // Phase B (>24h later): User opens app briefly ONLINE (>24h persisted load followed
+        // immediately by /register replacement with protected-history #GoCassini), then goes
+        // offline without opening #GoCassini > Gadget first!
+        async.elapse(const Duration(days: 2));
+        final onlineThenOfflineGlobal = await createConfiguredStore(
+          backend: backend,
+          messageDatabase: true,
+        );
+        testBinding.customGlobalStore = onlineThenOfflineGlobal;
+        onlineThenOfflineGlobal.expectedLoad = ExpectedLoad.persistedReplaced;
+        onlineThenOfflineGlobal.prepareRegisterQueueResponse = (conn) => conn.prepare(
+          json: _snapshotToJson(eg.initialSnapshot(
+            queueId: 'q2',
+            lastEventId: 10,
+            maxMessageId: 202,
+            streams: [general, goCassini],
+            subscriptions: [eg.subscription(general), eg.subscription(goCassini)],
+          )),
+        );
+        await onlineThenOfflineGlobal.perAccount(eg.selfAccount.id);
+        // Let _replaceStoreImmediately complete /register and initMessageDbFromRegister.
+        async.elapse(const Duration(milliseconds: 50));
+        await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
+        async.elapse(Duration.zero);
+
+        final replacedStore = onlineThenOfflineGlobal.perAccountSync(eg.selfAccount.id)!;
+        check(replacedStore.queueId).equals('q2');
+        final replacedConn = replacedStore.connection as FakeApiConnection;
+        replacedConn.clearPreparedResponses();
+        replacedConn.prepare(httpException: const SocketException('offline'));
+
+        final view2 = MessageListView.init(
+          store: replacedStore,
+          narrow: TopicNarrow(goCassini.streamId, TopicName('Gadget')),
+          anchor: const NumericAnchor(202),
+        );
+        unawaited(view2.fetchInitial());
+        async.elapse(Duration.zero);
+        check(view2.fetched).isTrue();
+        check(view2.messages.map((m) => m.id)).deepEquals([201, 202]);
+        view2.dispose();
+        replacedStore.updateMachine?.dispose();
+        testBinding.customGlobalStore = null;
+        onlineThenOfflineGlobal.dispose();
+      })));
   });
 }

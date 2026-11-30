@@ -41,6 +41,12 @@ class _PerAccountSearchStore implements MessageSearchStore {
   bool selfHasContentAccess(ZulipStream channel) => store.selfHasContentAccess(channel);
 
   @override
+  bool hasMessageChannelAccess(int channelId) {
+    final channel = store.streams[channelId];
+    return channel != null && store.selfHasContentAccess(channel);
+  }
+
+  @override
   bool isTopicVisible(int channelId, TopicName topic) =>
     store.isTopicVisible(channelId, topic);
 
