@@ -34,6 +34,7 @@ import 'unreads.dart';
 
 export 'notification_prefetch.dart'
   show
+    UnloadedPrefetchOutcome,
     kNotificationPrefetchAfter,
     kNotificationPrefetchBefore,
     prefetchUnloadedNotificationMessages;
@@ -545,6 +546,7 @@ class MessageStoreImpl extends HasChannelStore
     _unconfirmedPrefetchedChannels.clear();
     _channelHistoryPublic.clear();
     _locationUnknown.clear();
+    _prefetchedNotifTargets.clear();
     for (final view in _messageListViews) {
       view.handleStoreConfirmedChanged();
     }
@@ -553,6 +555,7 @@ class MessageStoreImpl extends HasChannelStore
   void _handleWriterPoisoned() {
     if (_disposed || !_dbActive) return;
     _dbActive = false;
+    _prefetchedNotifTargets.clear();
     final spansByKey = <String, List<({int lo, int top})>>{};
     for (final view in _messageListViews) {
       if (!view.fetched) continue;
@@ -2627,26 +2630,81 @@ class MessageStoreImpl extends HasChannelStore
     return writeFuture;
   }
 
-  final Map<String, Future<void>> _inFlightNotifPrefetches = {};
+  final Map<String, Future<({bool completed, bool networkFailed})>> _inFlightNotifPrefetches = {};
   final Map<String, int> _pendingNotifPrefetchMaxId = {};
+  final Map<String, ({int maxTargetId, int epoch, int? dropGen, int evictedBelow})>
+    _prefetchedNotifTargets = {};
+
+  bool _hasRecordedNotificationPrefetch(
+    SendableNarrow narrow,
+    String key,
+    int targetId,
+  ) {
+    final recorded = _prefetchedNotifTargets[key];
+    if (recorded == null) return false;
+    final int? currentDropGen = switch (narrow) {
+      TopicNarrow(:final channelId) => _coverage.dropGeneration(channelId),
+      DmNarrow() => null,
+    };
+    if (recorded.epoch != _coverage.epoch
+        || recorded.dropGen != currentDropGen
+        || recorded.evictedBelow != _coverage.evictedBelow) {
+      _prefetchedNotifTargets.remove(key);
+      return false;
+    }
+    return recorded.maxTargetId >= targetId;
+  }
+
+  void _recordCompletedNotificationPrefetch(
+    SendableNarrow narrow,
+    String key,
+    int targetId,
+  ) {
+    final int? currentDropGen = switch (narrow) {
+      TopicNarrow(:final channelId) => _coverage.dropGeneration(channelId),
+      DmNarrow() => null,
+    };
+    final prev = _prefetchedNotifTargets[key];
+    final prevValid = prev != null
+      && prev.epoch == _coverage.epoch
+      && prev.dropGen == currentDropGen
+      && prev.evictedBelow == _coverage.evictedBelow;
+    _prefetchedNotifTargets[key] = (
+      maxTargetId: prevValid ? math.max(prev.maxTargetId, targetId) : targetId,
+      epoch: _coverage.epoch,
+      dropGen: currentDropGen,
+      evictedBelow: _coverage.evictedBelow,
+    );
+  }
 
   /// Prefetch messages around [messageId] in [narrow] so the notified
-  /// conversation is available offline, returning any newly fetched messages.
+  /// conversation is available offline, returning any newly fetched messages
+  /// and whether the prefetch completed or hit a network/disposal error.
   ///
   /// Skips the network request when [messageId] and its surrounding context
   /// are already covered, and coalesces concurrent notifications for the same
   /// conversation. Never throws.
-  Future<List<Message>> prefetchNotificationMessages({
+  Future<({List<Message> messages, bool completed, bool networkFailed})>
+      prefetchNotificationMessages({
     required SendableNarrow narrow,
     required int messageId,
     Future<void>? abortTrigger,
   }) async {
-    if (_disposed || !dbActive) return const [];
+    if (_disposed || !dbActive) {
+      return (messages: const <Message>[], completed: false, networkFailed: true);
+    }
     final key = coverageKey(narrow);
-    if (key == null) return const [];
+    if (key == null) {
+      return (messages: const <Message>[], completed: true, networkFailed: false);
+    }
     if (narrow case TopicNarrow(:final channelId)) {
       final channel = streams[channelId];
-      if (channel == null || !selfHasContentAccess(channel)) return const [];
+      if (channel == null) {
+        return (messages: const <Message>[], completed: false, networkFailed: false);
+      }
+      if (!selfHasContentAccess(channel)) {
+        return (messages: const <Message>[], completed: true, networkFailed: false);
+      }
     }
 
     final existingInFlight = _inFlightNotifPrefetches[key];
@@ -2655,13 +2713,22 @@ class MessageStoreImpl extends HasChannelStore
       if (prevPending == null || messageId > prevPending) {
         _pendingNotifPrefetchMaxId[key] = messageId;
       }
-      await existingInFlight;
-      return const [];
+      final outcome = await existingInFlight;
+      if (_disposed || !dbActive) {
+        return (messages: const <Message>[], completed: false, networkFailed: true);
+      }
+      return (
+        messages: const <Message>[],
+        completed: outcome.completed,
+        networkFailed: outcome.networkFailed,
+      );
     }
 
-    final completer = Completer<void>();
+    final completer = Completer<({bool completed, bool networkFailed})>();
     _inFlightNotifPrefetches[key] = completer.future;
     final allFetched = <Message>[];
+    var completed = true;
+    var networkFailed = false;
     try {
       var targetId = messageId;
       while (!_disposed && dbActive) {
@@ -2671,23 +2738,40 @@ class MessageStoreImpl extends HasChannelStore
           targetId = nextId;
           continue;
         }
-        final batch = await _runSingleNotificationPrefetch(
+        final single = await _runSingleNotificationPrefetch(
           narrow: narrow,
+          key: key,
           targetMessageId: targetId,
           abortTrigger: abortTrigger,
         );
-        if (batch != null) {
-          allFetched.addAll(batch);
+        if (single.messages != null) {
+          allFetched.addAll(single.messages!);
+        }
+        if (!single.completed) {
+          completed = false;
+          networkFailed = single.networkFailed;
+          break;
         }
         final nextId = _pendingNotifPrefetchMaxId.remove(key);
         if (nextId == null) break;
         targetId = nextId;
       }
-      return allFetched;
+      if (_disposed || !dbActive) {
+        completed = false;
+        networkFailed = true;
+      }
+      return (
+        messages: allFetched,
+        completed: completed,
+        networkFailed: networkFailed,
+      );
     } finally {
       _pendingNotifPrefetchMaxId.remove(key);
       unawaited(_inFlightNotifPrefetches.remove(key));
-      completer.complete();
+      completer.complete((
+        completed: completed && !_disposed && dbActive,
+        networkFailed: networkFailed || _disposed || !dbActive,
+      ));
     }
   }
 
@@ -2704,6 +2788,7 @@ class MessageStoreImpl extends HasChannelStore
   ) async {
     if (_disposed || !dbActive) return true;
     if (targetId < _coverage.evictedBelow) return true;
+    if (_hasRecordedNotificationPrefetch(narrow, key, targetId)) return true;
     final chain = _coverage.chainAt(key, targetId);
     if (chain == null) return false;
 
@@ -2719,7 +2804,10 @@ class MessageStoreImpl extends HasChannelStore
       }
     }
     if (!targetPresent || _disposed || !dbActive) return targetPresent;
-    if (chain.reachesOldest) return true;
+    if (chain.reachesOldest
+        || (_coverage.evictedBelow > 0 && chain.lo <= _coverage.evictedBelow)) {
+      return true;
+    }
 
     int ramBeforeCount = 0;
     for (final m in messages.values) {
@@ -2745,19 +2833,28 @@ class MessageStoreImpl extends HasChannelStore
     return dbBeforeCount >= kNotificationPrefetchBefore;
   }
 
-  Future<List<Message>?> _runSingleNotificationPrefetch({
+  Future<({List<Message>? messages, bool completed, bool networkFailed})>
+      _runSingleNotificationPrefetch({
     required SendableNarrow narrow,
+    required String key,
     required int targetMessageId,
     Future<void>? abortTrigger,
   }) async {
-    if (_disposed || !dbActive) return null;
+    if (_disposed || !dbActive) {
+      return (messages: null, completed: false, networkFailed: true);
+    }
     final int? channelId = switch (narrow) {
       TopicNarrow(:final channelId) => channelId,
       DmNarrow() => null,
     };
     if (channelId != null) {
       final channel = streams[channelId];
-      if (channel == null || !selfHasContentAccess(channel)) return null;
+      if (channel == null) {
+        return (messages: null, completed: false, networkFailed: false);
+      }
+      if (!selfHasContentAccess(channel)) {
+        return (messages: null, completed: true, networkFailed: false);
+      }
     }
     final ticket = openFetchTicket(channelId: channelId);
     GetMessagesResult result;
@@ -2774,12 +2871,13 @@ class MessageStoreImpl extends HasChannelStore
     } catch (e) {
       assert(debugLog('Notification message prefetch failed: $e'));
       closeFetchTicket(ticket);
-      return null;
+      return (messages: null, completed: false, networkFailed: true);
     }
-    if (_disposed) {
+    if (_disposed || !dbActive) {
       closeFetchTicket(ticket);
-      return null;
+      return (messages: null, completed: false, networkFailed: true);
     }
+    final committedToEpoch = !ticket.overflowed && ticket.epoch == _coverage.epoch;
     Future<void>? dbWrite;
     try {
       dbWrite = _reconcileMessages(
@@ -2803,7 +2901,14 @@ class MessageStoreImpl extends HasChannelStore
     if (dbWrite != null) {
       await dbWrite;
     }
-    return result.messages;
+    if (_disposed || !dbActive) {
+      return (messages: result.messages, completed: false, networkFailed: true);
+    }
+    if (committedToEpoch && !ticket.overflowed && ticket.epoch == _coverage.epoch) {
+      _recordCompletedNotificationPrefetch(narrow, key, targetMessageId);
+      return (messages: result.messages, completed: true, networkFailed: false);
+    }
+    return (messages: result.messages, completed: false, networkFailed: false);
   }
 
   _RecordedCoveragePlan? _recordFetchCoverage({

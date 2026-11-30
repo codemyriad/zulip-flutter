@@ -334,6 +334,10 @@ UserSettings _$UserSettingsFromJson(Map<String, dynamic> json) => UserSettings(
   webInboxShowChannelFolders:
       json['web_inbox_show_channel_folders'] as bool? ?? true,
   presenceEnabled: json['presence_enabled'] as bool,
+  enableStreamPushNotifications:
+      json['enable_stream_push_notifications'] as bool? ?? false,
+  enableFollowedTopicPushNotifications:
+      json['enable_followed_topic_push_notifications'] as bool? ?? true,
 );
 
 const _$UserSettingsFieldMap = <String, String>{
@@ -343,6 +347,9 @@ const _$UserSettingsFieldMap = <String, String>{
   'emojiset': 'emojiset',
   'webInboxShowChannelFolders': 'web_inbox_show_channel_folders',
   'presenceEnabled': 'presence_enabled',
+  'enableStreamPushNotifications': 'enable_stream_push_notifications',
+  'enableFollowedTopicPushNotifications':
+      'enable_followed_topic_push_notifications',
 };
 
 Map<String, dynamic> _$UserSettingsToJson(UserSettings instance) =>
@@ -355,6 +362,10 @@ Map<String, dynamic> _$UserSettingsToJson(UserSettings instance) =>
       'emojiset': instance.emojiset,
       'web_inbox_show_channel_folders': instance.webInboxShowChannelFolders,
       'presence_enabled': instance.presenceEnabled,
+      'enable_stream_push_notifications':
+          instance.enableStreamPushNotifications,
+      'enable_followed_topic_push_notifications':
+          instance.enableFollowedTopicPushNotifications,
     };
 
 const _$EmojisetEnumMap = {

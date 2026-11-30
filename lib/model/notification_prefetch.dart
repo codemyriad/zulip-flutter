@@ -21,13 +21,24 @@ const kNotificationPrefetchBefore = 50;
 /// Number of newer messages requested when prefetching around a notification.
 const kNotificationPrefetchAfter = 20;
 
+/// Outcome of an unloaded background notification prefetch attempt.
+enum UnloadedPrefetchOutcome {
+  /// Target is already covered or was fetched and committed to SQLite.
+  completed,
+
+  /// Aborted before commit so a newly loading or cross-isolate `PerAccountStore`
+  /// can handle the prefetch instead.
+  yieldToLoadedStore,
+
+  /// Skipped or failed (e.g. DB not yet initialized or network error); keep
+  /// queued for retry when a `PerAccountStore` connects.
+  failed,
+}
+
 /// Prefetch messages around [targetMessageId] in [narrow] directly into
 /// [MessageDatabase] when no `PerAccountStore` is loaded for [account].
-///
-/// Returns `false` if [canProceedUnloaded] became false before committing
-/// (so the caller can hand off to a newly loading `PerAccountStore`),
-/// or `true` otherwise. Never throws.
-Future<bool> prefetchUnloadedNotificationMessages({
+/// Never throws.
+Future<UnloadedPrefetchOutcome> prefetchUnloadedNotificationMessages({
   required Account account,
   required MessageDbWriter writer,
   required ApiConnection Function() openConnection,
@@ -37,11 +48,13 @@ Future<bool> prefetchUnloadedNotificationMessages({
   Future<void>? abortTrigger,
 }) async {
   final key = coverageKey(narrow);
-  if (key == null || !canProceedUnloaded()) return true;
+  if (key == null) return UnloadedPrefetchOutcome.completed;
+  if (!canProceedUnloaded()) return UnloadedPrefetchOutcome.yieldToLoadedStore;
   final (channelId, topicKey, dmKey) = scopeFiltersForNarrow(narrow);
 
   final preCheck = await writer.runRead<({
     bool needed,
+    bool covered,
     int epoch,
     int? lastLiveAt,
   })>((db) async {
@@ -52,14 +65,14 @@ Future<bool> prefetchUnloadedNotificationMessages({
         || existing.userId != account.userId
         || existing.formatVersion != MessageDatabase.currentFormatVersion
         || existing.appliedThroughEventId == null) {
-      return (needed: false, epoch: 0, lastLiveAt: null);
+      return (needed: false, covered: false, epoch: 0, lastLiveAt: null);
     }
     if (targetMessageId < existing.evictedBelowMessageId) {
-      return (needed: false, epoch: existing.epoch, lastLiveAt: existing.lastLiveAt);
+      return (needed: false, covered: true, epoch: existing.epoch, lastLiveAt: existing.lastLiveAt);
     }
     final loaded = await db.loadAccountStateInTxn(account.id);
     if (loaded == null) {
-      return (needed: false, epoch: existing.epoch, lastLiveAt: existing.lastLiveAt);
+      return (needed: false, covered: false, epoch: existing.epoch, lastLiveAt: existing.lastLiveAt);
     }
     final now = ZulipBinding.instance.utcNow().millisecondsSinceEpoch ~/ 1000;
     final staging = MessageCoverage(epoch: loaded.account.epoch)
@@ -77,14 +90,16 @@ Future<bool> prefetchUnloadedNotificationMessages({
       );
     final chain = staging.chainAt(key, targetMessageId);
     if (chain == null) {
-      return (needed: true, epoch: loaded.account.epoch, lastLiveAt: loaded.account.lastLiveAt);
+      return (needed: true, covered: false, epoch: loaded.account.epoch, lastLiveAt: loaded.account.lastLiveAt);
     }
     final hasTarget = await db.hasStoredMessage(account.id, targetMessageId);
     if (!hasTarget && targetMessageId > loaded.account.eventHighWater && chain.isOpen) {
-      return (needed: true, epoch: loaded.account.epoch, lastLiveAt: loaded.account.lastLiveAt);
+      return (needed: true, covered: false, epoch: loaded.account.epoch, lastLiveAt: loaded.account.lastLiveAt);
     }
-    if (chain.reachesOldest) {
-      return (needed: false, epoch: loaded.account.epoch, lastLiveAt: loaded.account.lastLiveAt);
+    if (chain.reachesOldest
+        || (loaded.account.evictedBelowMessageId > 0
+            && chain.lo <= loaded.account.evictedBelowMessageId)) {
+      return (needed: false, covered: true, epoch: loaded.account.epoch, lastLiveAt: loaded.account.lastLiveAt);
     }
     final beforeCount = await db.countStoredBeforeInScope(
       account.id,
@@ -95,14 +110,21 @@ Future<bool> prefetchUnloadedNotificationMessages({
       beforeId: targetMessageId,
       limit: kNotificationPrefetchBefore,
     );
+    final alreadyCovered = beforeCount >= kNotificationPrefetchBefore;
     return (
-      needed: beforeCount < kNotificationPrefetchBefore,
+      needed: !alreadyCovered,
+      covered: alreadyCovered,
       epoch: loaded.account.epoch,
       lastLiveAt: loaded.account.lastLiveAt,
     );
   });
-  if (preCheck == null || !preCheck.needed) return true;
-  if (!canProceedUnloaded()) return false;
+  if (preCheck == null) return UnloadedPrefetchOutcome.failed;
+  if (!preCheck.needed) {
+    return preCheck.covered
+      ? UnloadedPrefetchOutcome.completed
+      : UnloadedPrefetchOutcome.failed;
+  }
+  if (!canProceedUnloaded()) return UnloadedPrefetchOutcome.yieldToLoadedStore;
 
   final GetMessagesResult result;
   final connection = openConnection();
@@ -118,11 +140,11 @@ Future<bool> prefetchUnloadedNotificationMessages({
     );
   } catch (e) {
     assert(debugLog('Unloaded notification message prefetch failed: $e'));
-    return true;
+    return UnloadedPrefetchOutcome.failed;
   } finally {
     connection.close();
   }
-  if (!canProceedUnloaded()) return false;
+  if (!canProceedUnloaded()) return UnloadedPrefetchOutcome.yieldToLoadedStore;
 
   final String? expectedTopicFold = switch (narrow) {
     TopicNarrow(:final topic) => serverTopicFold(topic.apiName),
@@ -161,26 +183,27 @@ Future<bool> prefetchUnloadedNotificationMessages({
       ),
     ));
   }
-  if (!canProceedUnloaded()) return false;
+  if (!canProceedUnloaded()) return UnloadedPrefetchOutcome.yieldToLoadedStore;
 
-  final committed = await writer.runTrackedPipeline(() {
-    return writer.enqueueWrite<bool>((db, {required removalOnly}) async {
-      if (removalOnly || !canProceedUnloaded()) return false;
+  final outcome = await writer.runTrackedPipeline(() {
+    return writer.enqueueWrite<UnloadedPrefetchOutcome>((db, {required removalOnly}) async {
+      if (removalOnly) return UnloadedPrefetchOutcome.failed;
+      if (!canProceedUnloaded()) return UnloadedPrefetchOutcome.yieldToLoadedStore;
       return db.transaction(() async {
-        if (!canProceedUnloaded()) return false;
+        if (!canProceedUnloaded()) return UnloadedPrefetchOutcome.yieldToLoadedStore;
         final valid = await db.ensureAccountInTxn(
           accountId: account.id,
           realmUrl: account.realmUrl,
           userId: account.userId,
         );
-        if (valid == null) return true;
+        if (valid == null) return UnloadedPrefetchOutcome.failed;
         final loaded = await db.loadAccountStateInTxn(account.id);
-        if (loaded == null) return true;
+        if (loaded == null) return UnloadedPrefetchOutcome.failed;
         // Abort if a live store in another isolate advanced epoch or liveness
         // while our HTTP request was in flight.
         if (loaded.account.epoch != preCheck.epoch
             || loaded.account.lastLiveAt != preCheck.lastLiveAt) {
-          return false;
+          return UnloadedPrefetchOutcome.failed;
         }
 
         List<FetchBounds> intervals = topicFoldMismatch
@@ -315,9 +338,9 @@ Future<bool> prefetchUnloadedNotificationMessages({
             await db.replaceCoverageKeysInTxn(account.id, dirty);
           }
         }
-        return true;
+        return UnloadedPrefetchOutcome.completed;
       });
     });
   });
-  return committed ?? true;
+  return outcome ?? UnloadedPrefetchOutcome.failed;
 }

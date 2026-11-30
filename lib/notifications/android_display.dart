@@ -13,6 +13,7 @@ import '../log.dart';
 import '../model/avatar_url.dart';
 import '../model/binding.dart';
 import '../model/localizations.dart';
+import '../model/narrow.dart';
 import '../model/store.dart';
 import '../widgets/color.dart';
 import '../widgets/realm_image_provider.dart';
@@ -220,15 +221,18 @@ class AndroidNotificationDisplayManager {
     await AndroidNotificationChannelManager.ensureChannel();
   }
 
-  static Future<void> onNotifPayload(NotifPayloadWithIdentity data, Account account) async {
+  static Future<int?> onNotifPayload(NotifPayloadWithIdentity data, Account account) async {
     assert(defaultTargetPlatform == TargetPlatform.android);
     switch (data) {
-      case NotifPayloadNewMessage(): await _onNotifPayloadNewMessage(data, account);
-      case NotifPayloadRemove(): await _onNotifPayloadRemove(data);
+      case NotifPayloadNewMessage():
+        return _onNotifPayloadNewMessage(data, account);
+      case NotifPayloadRemove():
+        await _onNotifPayloadRemove(data);
+        return null;
     }
   }
 
-  static Future<void> _onNotifPayloadNewMessage(NotifPayloadNewMessage data, Account account) async {
+  static Future<int> _onNotifPayloadNewMessage(NotifPayloadNewMessage data, Account account) async {
     assert(debugLog('notif message content: ${data.content}'));
     assert(account.realmUrl.origin == data.realmUrl.origin
         && account.userId == data.userId);
@@ -316,6 +320,7 @@ class AndroidNotificationDisplayManager {
       extras: {
         // Used to decide when a `NotifPayloadRemove` event should clear this notification.
         kExtraLastMessageId: data.messageId.toString(),
+        kExtraNotificationUrl: intentDataUrl.toString(),
       },
 
       contentIntent: PendingIntent(
@@ -362,6 +367,7 @@ class AndroidNotificationDisplayManager {
       // TODO(android-12): cut this autoCancel workaround
       autoCancel: true,
     );
+    return firstMessageId;
   }
 
   static Future<void> _onNotifPayloadRemove(NotifPayloadRemove data) async {
@@ -448,6 +454,90 @@ class AndroidNotificationDisplayManager {
     }
   }
 
+  /// Returns `(narrow, messageId)` targets for all active conversation
+  /// notifications currently shown on Android for [account], including both
+  /// the latest notified message and (when grouped) the earliest retained
+  /// message that tapping the notification opens. Never throws.
+  static Future<List<({SendableNarrow narrow, int messageId})>>
+      activeNotificationTargetsForAccount(Account account) async {
+    if (defaultTargetPlatform != TargetPlatform.android) return const [];
+    try {
+      final groupKey = accountKeyForNotif(account.realmUrl, account.userId);
+      final activeNotifications = await _androidHost.getActiveNotifications(
+        desiredNotificationExtras: const [kExtraLastMessageId, kExtraNotificationUrl],
+        desiredMessageExtras: const [kExtraZulipMessageId],
+        includeMessagingStyle: true,
+      );
+      final targets = <({SendableNarrow narrow, int messageId})>[];
+      for (final sbn in activeNotifications) {
+        final notification = sbn.notification;
+        if (notification.group != groupKey || sbn.tag == groupKey) continue;
+
+        SendableNarrow? narrow;
+        int? firstMessageId;
+        final notifUrlStr = notification.extras[kExtraNotificationUrl];
+        if (notifUrlStr != null) {
+          final parsedUrl = Uri.tryParse(notifUrlStr);
+          if (parsedUrl != null) {
+            try {
+              final openPayload = NotificationOpenPayload.parseNotificationUrl(parsedUrl);
+              if (openPayload.narrow case final SendableNarrow sendable) {
+                narrow = sendable;
+              }
+              firstMessageId = openPayload.messageId;
+            } on FormatException {
+              // Fall back to tag/messagingStyle below.
+            }
+          }
+        }
+        if (narrow == null) {
+          final tag = sbn.tag;
+          final prefix = '$groupKey|';
+          if (tag.startsWith(prefix)) {
+            final conv = tag.substring(prefix.length);
+            if (conv.startsWith('stream:')) {
+              final rest = conv.substring('stream:'.length);
+              final colon = rest.indexOf(':');
+              if (colon > 0) {
+                final channelId = int.tryParse(rest.substring(0, colon));
+                final topic = rest.substring(colon + 1);
+                if (channelId != null) {
+                  narrow = TopicNarrow(channelId, TopicName(topic));
+                }
+              }
+            } else if (conv.startsWith('dm:')) {
+              final idsStr = conv.substring('dm:'.length);
+              final ids = idsStr.split(',').map(int.tryParse).toList();
+              if (ids.isNotEmpty && ids.every((id) => id != null)) {
+                narrow = DmNarrow(
+                  allRecipientIds: ids.cast<int>(),
+                  selfUserId: account.userId,
+                );
+              }
+            }
+          }
+        }
+        if (narrow == null) continue;
+
+        firstMessageId ??= int.tryParse(
+          notification.messagingStyle?.messages.firstOrNull?.extras[kExtraZulipMessageId] ?? '');
+        final lastMessageId = int.tryParse(
+          notification.extras[kExtraLastMessageId] ?? '');
+
+        if (lastMessageId != null) {
+          targets.add((narrow: narrow, messageId: lastMessageId));
+        }
+        if (firstMessageId != null && firstMessageId != lastMessageId) {
+          targets.add((narrow: narrow, messageId: firstMessageId));
+        }
+      }
+      return targets;
+    } catch (e) {
+      assert(debugLog('Failed to read active Android notifications for prefetch: $e'));
+      return const [];
+    }
+  }
+
   /// The constant numeric "ID" we use for all non-test notifications,
   /// along with unique tags.
   ///
@@ -463,6 +553,10 @@ class AndroidNotificationDisplayManager {
   /// clear that specific notification.
   @visibleForTesting
   static const kExtraLastMessageId = 'lastZulipMessageId';
+
+  /// A key we use in [Notification.extras] for the notification's tap intent URL.
+  @visibleForTesting
+  static const kExtraNotificationUrl = 'zulipNotificationUrl';
 
   /// A key we use in [MessagingStyleMessage.extras] for the [Message.id] of
   /// the Zulip message that message represents.

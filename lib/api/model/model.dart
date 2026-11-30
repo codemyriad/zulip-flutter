@@ -341,6 +341,8 @@ enum UserSettingName {
   emojiset,
   webInboxShowChannelFolders,
   presenceEnabled,
+  enableStreamPushNotifications,
+  enableFollowedTopicPushNotifications,
   ;
 
   /// Get a [UserSettingName] from a raw, snake-case string we recognize, else null.

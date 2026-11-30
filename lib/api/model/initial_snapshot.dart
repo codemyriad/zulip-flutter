@@ -391,6 +391,10 @@ class UserSettings {
   @JsonKey(defaultValue: true)
   bool webInboxShowChannelFolders; // TODO(server-12) remove default value
   bool presenceEnabled;
+  @JsonKey(defaultValue: false)
+  bool enableStreamPushNotifications;
+  @JsonKey(defaultValue: true)
+  bool enableFollowedTopicPushNotifications;
 
   // TODO more, as needed. When adding a setting here, please also:
   // (1) add it to the [UserSettingName] enum
@@ -405,6 +409,8 @@ class UserSettings {
     required this.emojiset,
     required this.webInboxShowChannelFolders,
     required this.presenceEnabled,
+    this.enableStreamPushNotifications = false,
+    this.enableFollowedTopicPushNotifications = true,
   });
 
   factory UserSettings.fromJson(Map<String, dynamic> json) =>
