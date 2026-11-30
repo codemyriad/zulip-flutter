@@ -431,6 +431,30 @@ void main() {
           check(find.text('message 2')).findsOne();
         });
 
+        testWidgets('at same conversation before MessageListPage state mounts, replaces route with message anchor', (tester) async {
+          final stream = eg.stream();
+          final message1 = eg.streamMessage(stream: stream, topic: 'a');
+          final message2 = eg.streamMessage(stream: stream, topic: 'a');
+          await testBinding.globalStore.add(eg.selfAccount, eg.initialSnapshot(
+            streams: [stream], subscriptions: [eg.subscription(stream)]));
+          await prepare(tester);
+
+          // Push MessageListPage without pumping yet so stateOfRoute is still null.
+          navigator = await ZulipApp.navigator;
+          final initialRoute = MessageListPage.buildRoute(
+            accountId: eg.selfAccount.id,
+            narrow: TopicNarrow.ofMessage(message1));
+          unawaited(navigator.push(initialRoute));
+          pushedRoutes.clear();
+
+          // Tapping notification for message2 replaces the unmounted route with
+          // initAnchorMessageId: message2.id instead of dropping the message anchor.
+          scheduleNotificationTapEvent(eg.selfAccount, message2);
+          await tester.idle();
+          check(lastPoppedRoute).equals(initialRoute);
+          matchesNavigation(check(pushedRoutes).single, eg.selfAccount, message2);
+        });
+
         testWidgets('at different conversation, proceeds normally', (tester) async {
           final stream = eg.stream();
           final message1 = eg.streamMessage(stream: stream, topic: 'a');

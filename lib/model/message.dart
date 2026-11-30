@@ -66,6 +66,10 @@ mixin MessageStore on ChannelStore {
   /// Whether [messageId] is marked possibly stale in memory.
   bool isMessageMaybeStale(int messageId);
 
+  /// Whether messages in [channelId] may be exposed locally (either confirmed
+  /// content access or an unconfirmed post-watermark prefetched channel).
+  bool hasMessageChannelAccess(int channelId);
+
   Set<MessageListView> get debugMessageListViews;
 
   void registerMessageList(MessageListView view);
@@ -257,6 +261,9 @@ mixin ProxyMessageStore on MessageStore {
   @override
   bool isMessageMaybeStale(int messageId) =>
     messageStore.isMessageMaybeStale(messageId);
+  @override
+  bool hasMessageChannelAccess(int channelId) =>
+    messageStore.hasMessageChannelAccess(channelId);
   @override
   void registerMessageList(MessageListView view) =>
     messageStore.registerMessageList(view);
@@ -1077,6 +1084,13 @@ class MessageStoreImpl extends HasChannelStore
     if (_disposed || !coverageEnabled || limit <= 0) return null;
     if (!dbActive && messages.isEmpty) return null;
 
+    SavedMessageSearchResult? nonEmptyOrPagination(SavedMessageSearchResult? res) {
+      if (beforeMessageId == null && res != null && res.messages.isEmpty) {
+        return null;
+      }
+      return res;
+    }
+
     switch (narrow) {
       case KeywordSearchNarrow(:final keyword):
         return searchSavedMessages(
@@ -1087,7 +1101,7 @@ class MessageStoreImpl extends HasChannelStore
         );
 
       case CombinedFeedNarrow():
-        return _querySavedMessages(
+        return nonEmptyOrPagination(await _querySavedMessages(
           sqlSpec: const StoredMessageSearchSpec(),
           matches: (m) => switch (m) {
             StreamMessage() => () {
@@ -1105,10 +1119,10 @@ class MessageStoreImpl extends HasChannelStore
           beforeMessageId: beforeMessageId,
           limit: limit,
           isUnreadFromStore: isUnreadFromStore,
-        );
+        ));
 
       case MentionsNarrow():
-        return _querySavedMessages(
+        return nonEmptyOrPagination(await _querySavedMessages(
           sqlSpec: const StoredMessageSearchSpec(
             anyFlagsMask: StoredMessageFlags.mentioned
               | StoredMessageFlags.streamWildcardMentioned
@@ -1126,13 +1140,13 @@ class MessageStoreImpl extends HasChannelStore
           beforeMessageId: beforeMessageId,
           limit: limit,
           isUnreadFromStore: isUnreadFromStore,
-        );
+        ));
 
       case StarredMessagesNarrow():
         if (!isStarredMessagesAtCap && starredMessages.isEmpty) {
           return (messages: <Message>[], hasMoreOlder: false);
         }
-        return _querySavedMessages(
+        return nonEmptyOrPagination(await _querySavedMessages(
           sqlSpec: StoredMessageSearchSpec(
             allowedMessageIds: !isStarredMessagesAtCap
               ? Set<int>.of(starredMessages)
@@ -1151,7 +1165,7 @@ class MessageStoreImpl extends HasChannelStore
           beforeMessageId: beforeMessageId,
           limit: limit,
           isUnreadFromStore: isUnreadFromStore,
-        );
+        ));
 
       case ChannelNarrow() || TopicNarrow() || DmNarrow():
         return null;

@@ -23,6 +23,7 @@ import 'package:zulip/model/message.dart';
 import 'package:zulip/model/message_coverage.dart';
 import 'package:zulip/model/message_list.dart';
 import 'package:zulip/model/narrow.dart';
+import 'package:zulip/model/settings.dart';
 import 'package:zulip/model/store.dart';
 
 import '../api/fake_api.dart';
@@ -5956,6 +5957,178 @@ void main() {
         ..has((c) => c.isOpen, 'isOpen').isTrue();
       check(channelModel.messages.map((m) => m.id).toList()).deepEquals([5, 20]);
     }));
+
+    test('dbActive with zero cached matches returns null for CombinedFeedNarrow, MentionsNarrow, and uncached StarredMessagesNarrow', () => awaitFakeAsync((async) async {
+      BackoffMachine.debugDuration = const Duration(seconds: 10);
+      addTearDown(() => BackoffMachine.debugDuration = null);
+      await testBinding.globalStore.settings.setBool(BoolGlobalSetting.messageDatabase, true);
+      addTearDown(() => testBinding.globalStore.backend.closeMessageDb());
+
+      final stream = eg.stream(streamId: 10, name: 'General');
+      await prepare(
+        narrow: const MentionsNarrow(),
+        stream: stream,
+        starredMessages: [999], // starred exists on server, not cached locally
+      );
+      store.debugSetCoverageEnabled(true);
+      await store.initMessageDbFromRegister(lastEventId: 0);
+
+      for (final narrow in const <Narrow>[
+        CombinedFeedNarrow(),
+        MentionsNarrow(),
+        StarredMessagesNarrow(),
+      ]) {
+        final v = MessageListView.init(store: store, narrow: narrow, anchor: AnchorCode.newest);
+        connection.prepare(httpException: const SocketException('offline'));
+        unawaited(v.fetchInitial());
+        async.elapse(Duration.zero);
+        // Must NOT synthesize a false authoritative empty list (`fetched == true, messages.isEmpty`).
+        check(v)
+          ..fetched.isFalse()
+          ..fetchInitialFailing.isTrue()
+          ..showingSavedMessages.isFalse();
+        v.dispose();
+      }
+    }));
+
+    test('showingSavedMessages ignores live MessageEvent gap appends and handleMessagesLearnedFromFetch invalidation', () => awaitFakeAsync((async) async {
+      BackoffMachine.debugDuration = const Duration(seconds: 10);
+      addTearDown(() => BackoffMachine.debugDuration = null);
+      TestZulipBinding.instance.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(TestZulipBinding.instance.reset);
+
+      final stream = eg.stream(streamId: 10, name: 'General');
+      await prepare(narrow: const CombinedFeedNarrow(), stream: stream);
+      store.debugSetCoverageEnabled(true);
+
+      final m10 = eg.streamMessage(id: 10, stream: stream, topic: 'T', content: '<p>saved 10</p>');
+      await store.handleEvent(eg.messageEvent(m10));
+
+      connection.prepare(httpException: const SocketException('offline'));
+      unawaited(model.fetchInitial());
+      async.elapse(Duration.zero);
+      check(model)
+        ..showingSavedMessages.isTrue()
+        ..haveNewest.isTrue();
+      check(model.messages.map((m) => m.id).toList()).deepEquals([10]);
+
+      // Another view's fetch learning a newer message must NOT invalidate haveNewest on saved view.
+      final m50 = eg.streamMessage(id: 50, stream: stream, topic: 'T', content: '<p>gap 50</p>');
+      model.handleMessagesLearnedFromFetch([m50]);
+      check(model.haveNewest).isTrue();
+
+      // A live MessageEvent across an unknown offline gap must NOT append directly to saved view.
+      final m60 = eg.streamMessage(id: 60, stream: stream, topic: 'T', content: '<p>live 60</p>');
+      await store.handleEvent(eg.messageEvent(m60));
+      check(model.messages.map((m) => m.id).toList()).deepEquals([10]);
+
+      connection.prepare(json: newestResult(foundOldest: true, messages: [m10, m50, m60]).toJson());
+      async.elapse(const Duration(seconds: 10));
+    }));
+
+    test('offline pagination failure banner clears and backoff wakes on event-stream recovery', () => awaitFakeAsync((async) async {
+      BackoffMachine.debugDuration = const Duration(seconds: 30);
+      addTearDown(() => BackoffMachine.debugDuration = null);
+
+      final stream = eg.stream(streamId: 10, name: 'General');
+      await prepare(narrow: TopicNarrow(stream.streamId, eg.t('T')), stream: stream);
+      store.debugSetCoverageEnabled(true);
+
+      final m100 = eg.streamMessage(id: 100, stream: stream, topic: 'T', content: '<p>100</p>');
+      await prepareMessages(foundOldest: false, messages: [m100]);
+      store.debugSetConfirmed(false);
+      check(model.showStaleOfflineBanner).isFalse();
+
+      connection.prepare(httpException: const SocketException('offline'));
+      await check(model.fetchOlder()).throws<NetworkException>();
+      check(model.showOfflineOlderNotice).isTrue();
+      check(model.showStaleOfflineBanner).isTrue();
+      check(model.busyFetchingMore).isTrue();
+
+      // Recovering the event stream clears the stuck offline banner and wakes pagination backoff.
+      model.handleEventStreamRecovered();
+      async.flushMicrotasks();
+      check(model.showOfflineOlderNotice).isFalse();
+      check(model.showStaleOfflineBanner).isFalse();
+      check(model.busyFetchingMore).isFalse();
+    }));
+
+    test('uncached NumericAnchor falls back to newest immediately offline and after 500ms on hung online fetch', () => awaitFakeAsync((async) async {
+      final stream = eg.stream(streamId: 10, name: 'General');
+      await prepare(narrow: TopicNarrow(stream.streamId, eg.t('T')), stream: stream);
+      store.debugSetCoverageEnabled(true);
+
+      final m100 = eg.streamMessage(id: 100, stream: stream, topic: 'T', content: '<p>cached 100</p>');
+      await prepareMessages(foundOldest: false, messages: [m100]);
+
+      // Case 1: Hung online network opening uncached NumericAnchor(5) -> waits <500ms, falls back at 500ms.
+      final hungView = MessageListView.init(
+        store: store,
+        narrow: TopicNarrow(stream.streamId, eg.t('T')),
+        anchor: const NumericAnchor(5),
+      );
+      final m5 = eg.streamMessage(id: 5, stream: stream, topic: 'T', content: '<p>older 5</p>');
+      connection.prepare(
+        delay: const Duration(seconds: 30),
+        json: eg.nearGetMessagesResult(
+          anchor: 5,
+          foundOldest: true,
+          foundNewest: true,
+          messages: [m5, m100],
+        ).toJson(),
+      );
+      unawaited(hungView.fetchInitial());
+      async.elapse(const Duration(milliseconds: 400));
+      check(hungView.fetched).isFalse();
+
+      async.elapse(const Duration(milliseconds: 100));
+      check(hungView.fetched).isTrue();
+      check(hungView.messages.map((m) => m.id).toList()).deepEquals([100]);
+
+      // When server finally responds, replaces fallback cleanly with [5, 100].
+      async.elapse(const Duration(seconds: 30));
+      check(hungView.messages.map((m) => m.id).toList()).deepEquals([5, 100]);
+      hungView.dispose();
+
+      // Case 2: Offline (!hasConnectivity) opening uncached NumericAnchor(5) -> falls back immediately!
+      TestZulipBinding.instance.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(TestZulipBinding.instance.reset);
+      final offlineGlobal = eg.globalStore();
+      addTearDown(offlineGlobal.dispose);
+      await offlineGlobal.add(eg.selfAccount, eg.initialSnapshot(
+        streams: [stream], subscriptions: [eg.subscription(stream)]));
+      final offlineStore = await offlineGlobal.perAccount(eg.selfAccount.id);
+      async.elapse(Duration.zero);
+      offlineStore.debugSetCoverageEnabled(true);
+      final t = offlineStore.openFetchTicket(channelId: stream.streamId);
+      offlineStore.reconcileMessages(
+        [m100],
+        ticket: t,
+        coverageRequest: FetchCoverageRequest(
+          narrow: TopicNarrow(stream.streamId, eg.t('T')),
+          numBefore: 50,
+          numAfter: 50,
+          includeAnchor: true,
+          foundOldest: false,
+          foundNewest: true,
+          historyLimited: false,
+          resolvedAnchor: 100,
+        ),
+      );
+      offlineStore.closeFetchTicket(t);
+      final offlineConn = offlineStore.connection as FakeApiConnection;
+      offlineConn.prepare(delay: const Duration(seconds: 5), httpException: const SocketException('offline'));
+      final offlineView = MessageListView.init(
+        store: offlineStore,
+        narrow: TopicNarrow(stream.streamId, eg.t('T')),
+        anchor: const NumericAnchor(5),
+      );
+      unawaited(offlineView.fetchInitial());
+      async.flushMicrotasks();
+      check(offlineView.fetched).isTrue();
+      check(offlineView.messages.map((m) => m.id).toList()).deepEquals([100]);
+      offlineView.dispose();
+    }));
   });
 }
 
@@ -6022,11 +6195,17 @@ void checkInvariants(MessageListView model) {
       final conversation = message.conversation;
       switch (model.narrow) {
         case CombinedFeedNarrow():
-          check(model.store.isTopicVisible(conversation.streamId, conversation.topic))
-            .isTrue();
+          check(
+            model.store.isTopicVisible(conversation.streamId, conversation.topic)
+              || (model.store.streams[conversation.streamId] == null
+                  && model.store.hasMessageChannelAccess(conversation.streamId)),
+          ).isTrue();
         case ChannelNarrow():
-          check(model.store.isTopicVisibleInChannel(conversation.streamId, conversation.topic))
-            .isTrue();
+          check(
+            model.store.isTopicVisibleInChannel(conversation.streamId, conversation.topic)
+              || (model.store.streams[conversation.streamId] == null
+                  && model.store.hasMessageChannelAccess(conversation.streamId)),
+          ).isTrue();
         case TopicNarrow():
         case DmNarrow():
         case MentionsNarrow():

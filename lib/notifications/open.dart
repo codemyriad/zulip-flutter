@@ -107,8 +107,16 @@ class NotificationOpenService {
       if (messageId != null) {
         // TODO: Scroll to the message if it's already nearby,
         //   instead of fetching the message list afresh anchored there.
-        MessageListPage.stateOfRoute(currentPageRoute)
-          ?.refresh(NumericAnchor(messageId));
+        final state = MessageListPage.stateOfRoute(currentPageRoute);
+        if (state != null) {
+          state.refresh(NumericAnchor(messageId));
+        } else {
+          unawaited(navigator.pushReplacement(MessageListPage.buildRoute(
+            accountId: account.id,
+            narrow: data.narrow,
+            initAnchorMessageId: messageId,
+          )));
+        }
       }
       return;
     }
