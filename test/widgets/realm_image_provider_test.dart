@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -371,6 +372,29 @@ void main() {
       await pumpImage(tester, networkFirstUrl);
       checkImageShown(tester);
       check(httpClient.requestedUrls).isEmpty();
+      debugNetworkImageHttpClientProvider = null;
+    });
+
+    testWidgets('network-first falls back to disk cache when response stalls past timeout', (tester) async {
+      await prepare();
+      final stalledHttpClient = FakeImageHttpClient();
+      stalledHttpClient.request.responseCompleter = Completer<HttpClientResponse>();
+      debugNetworkImageHttpClientProvider = () => stalledHttpClient;
+
+      await putCached(networkFirstUrl, imageBytes);
+      await tester.pumpWidget(GlobalStoreWidget(
+        child: PerAccountStoreWidget(accountId: eg.selfAccount.id,
+          child: RealmContentNetworkImage(networkFirstUrl))));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 11));
+      for (int i = 0; i < 50; i++) {
+        final rawImages = tester.widgetList<RawImage>(find.byType(RawImage));
+        if (rawImages.any((w) => w.image != null)) break;
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump();
+      }
+      checkImageShown(tester);
       debugNetworkImageHttpClientProvider = null;
     });
   });

@@ -5,14 +5,17 @@ import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import '../api/core.dart';
 import '../api/model/model.dart';
 import '../api/notifications.dart';
 import '../host/android_notifications.dart';
 import '../log.dart';
+import '../model/avatar_url.dart';
 import '../model/binding.dart';
 import '../model/localizations.dart';
 import '../model/store.dart';
 import '../widgets/color.dart';
+import '../widgets/realm_image_provider.dart';
 import '../widgets/theme.dart';
 import 'open.dart';
 import 'presentation.dart';
@@ -292,7 +295,7 @@ class AndroidNotificationDisplayManager {
       person: Person(
         key: _personKey(data.realmUrl, data.senderId),
         name: data.senderFullName,
-        iconBitmap: await _fetchBitmap(data.senderAvatarUrl)),
+        iconBitmap: await _fetchBitmap(data.senderAvatarUrl, account)),
       extras: {kExtraZulipMessageId: data.messageId.toString()}));
 
     final intentDataUrl = NotificationOpenPayload.fromNotifPayload(data,
@@ -470,15 +473,48 @@ class AndroidNotificationDisplayManager {
 
   static String _personKey(Uri realmUrl, int userId) => "$realmUrl|$userId";
 
-  static Future<Uint8List?> _fetchBitmap(Uri url) async {
+  static const _avatarFetchTimeout = Duration(seconds: 4);
+
+  static Future<Uint8List?> _fetchBitmap(Uri url, Account account) async {
+    final avatarUrl = GravatarUrl.isGravatarUrl(url)
+      ? GravatarUrl(resolvedUrl: url)
+      : UploadedAvatarUrl(resolvedUrl: url);
+    final policy = ImageDiskCachePolicy.forUrl(
+      url,
+      realmUrl: account.realmUrl,
+      contentImmutable: avatarUrl.contentImmutable,
+      versionTracksContent: avatarUrl.versionTracksContent,
+    );
+    final diskCache = ZulipBinding.instance.imageDiskCache;
+    if (policy == ImageDiskCachePolicy.cacheFirst) {
+      try {
+        final cached = await diskCache.get(account.id, url);
+        if (cached != null && cached.isNotEmpty) return cached;
+      } catch (_) {}
+    }
+
     try {
-      // TODO timeout to prevent waiting indefinitely
-      final resp = await http.get(url);
-      if (resp.statusCode == HttpStatus.ok) {
+      final resp = await http.get(
+        url,
+        headers: {
+          if (tryGetOrigin(url) == account.realmUrl.origin)
+            ...authHeader(email: account.email, apiKey: account.apiKey),
+          ...userAgentHeader(),
+        },
+      ).timeout(_avatarFetchTimeout);
+      if (resp.statusCode == HttpStatus.ok && resp.bodyBytes.isNotEmpty) {
+        unawaited(diskCache.put(account.id, url, resp.bodyBytes).catchError((_) {}));
         return resp.bodyBytes;
       }
     } catch (e) {
       // TODO(log)
+    }
+
+    if (policy == ImageDiskCachePolicy.networkFirst) {
+      try {
+        final cached = await diskCache.get(account.id, url);
+        if (cached != null && cached.isNotEmpty) return cached;
+      } catch (_) {}
     }
     return null;
   }

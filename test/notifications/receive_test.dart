@@ -656,5 +656,128 @@ void main() {
       );
       check(ackHandled).isTrue();
     });
+
+    test('background notification falls back to unloaded DB prefetch when IsolateNameServer holds a dead port', () =>
+      runWithAvatarHttp(() => awaitFakeAsync(initialTime: baseTime, (async) async {
+        setupNotifTestEnvironment();
+        final stream = eg.stream(streamId: 10, name: 'general');
+        final backend = TestGlobalStoreBackend();
+        addTearDown(backend.closeMessageDb);
+
+        // Session 1: Initialize account in MessageDatabase.
+        final session1Global = await createConfiguredStore(
+          backend: backend,
+          messageDatabase: true,
+        );
+        session1Global.prepareRegisterQueueResponse = (conn) => conn.prepare(
+          json: _snapshotToJson(eg.initialSnapshot(
+            queueId: 'q1',
+            lastEventId: 1,
+            maxMessageId: 100,
+            streams: [stream],
+            subscriptions: [eg.subscription(stream)],
+          )),
+        );
+        await session1Global.perAccount(eg.selfAccount.id);
+        async.elapse(Duration.zero);
+        await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
+        session1Global.dispose();
+
+        // Simulate a cached Android OS process after MainActivity was destroyed
+        // without unregistering its ReceivePort, then an FCM background isolate runs.
+        final bgGlobal = await createConfiguredStore(
+          backend: backend,
+          messageDatabase: true,
+        );
+        testBinding.customGlobalStore = bgGlobal;
+        await NotificationService.instance.start();
+        NotificationService.debugIsMainIsolate = false;
+
+        final deadPort = ReceivePort();
+        IsolateNameServer.removePortNameMapping('zulip_notification_prefetch_main_v1');
+        IsolateNameServer.registerPortWithName(
+          deadPort.sendPort,
+          'zulip_notification_prefetch_main_v1',
+        );
+        deadPort.close();
+        addTearDown(() => IsolateNameServer.removePortNameMapping('zulip_notification_prefetch_main_v1'));
+
+        final m175 = eg.streamMessage(
+          id: 175,
+          stream: stream,
+          topic: 'dead-port',
+          content: '<p>Recovered after dead port</p>',
+        );
+        final bgConn = bgGlobal.apiConnectionFromAccount(eg.selfAccount) as FakeApiConnection;
+        bgConn.prepare(
+          json: eg.newestGetMessagesResult(
+            foundOldest: true,
+            messages: [m175],
+          ).toJson()..['anchor'] = 175,
+        );
+
+        final notifPayload = notifPayloadNewMessage(m175, streamName: stream.name);
+        final fcm = await _encodeFcmForStore(bgGlobal, notifPayload);
+        testBinding.firebaseMessaging.onBackgroundMessage.add(fcm);
+
+        // Advance past the 2.5s ack timeout so forwarding gives up and unloaded prefetch runs.
+        async.elapse(const Duration(seconds: 3));
+        await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
+
+        check(bgConn.takeRequests()).length.equals(1);
+        check(await testBinding.imageDiskCache.get(
+          eg.selfAccount.id, notifPayload.senderAvatarUrl)).isNotNull();
+
+        testBinding.customGlobalStore = null;
+        bgGlobal.dispose();
+
+        // Cold-start offline and verify message 175 is immediately available!
+        final offlineGlobal = await createConfiguredStore(
+          backend: backend,
+          messageDatabase: true,
+        );
+        testBinding.customGlobalStore = offlineGlobal;
+        offlineGlobal.expectedLoad = ExpectedLoad.persisted;
+        offlineGlobal.prepareResumedPollResponse = (conn) =>
+          conn.prepare(httpException: const SocketException('offline'));
+        final offlineStore = await offlineGlobal.perAccount(eg.selfAccount.id);
+        final offlineConn = offlineStore.connection as FakeApiConnection;
+        async.elapse(Duration.zero);
+        offlineConn.clearPreparedResponses();
+        offlineConn.prepare(httpException: const SocketException('offline'));
+
+        final view = MessageListView.init(
+          store: offlineStore,
+          narrow: TopicNarrow(stream.streamId, TopicName('dead-port')),
+          anchor: const NumericAnchor(175),
+        );
+        unawaited(view.fetchInitial());
+        async.elapse(Duration.zero);
+        check(view.fetched).isTrue();
+        check(view.messages.map((m) => m.id)).deepEquals([175]);
+        view.dispose();
+      })));
+
+    test('stalled avatar HTTP request times out without blocking notification display', () =>
+      awaitFakeAsync(initialTime: baseTime, (async) async {
+        final stalledClient = http_testing.MockClient((_) => Completer<http.Response>().future);
+        await http.runWithClient(() async {
+          setupNotifTestEnvironment();
+          final stream = eg.stream(streamId: 10, name: 'general');
+          final globalStore = await createConfiguredStore(messageDatabase: false);
+          testBinding.customGlobalStore = globalStore;
+          await NotificationService.instance.start();
+
+          final msg = eg.streamMessage(id: 180, stream: stream, topic: 'avatar-stall');
+          final fcm = await _encodeFcmForStore(
+            globalStore,
+            notifPayloadNewMessage(msg, streamName: stream.name),
+          );
+          testBinding.firebaseMessaging.onMessage.add(fcm);
+          async.elapse(const Duration(seconds: 5));
+
+          check(testBinding.androidNotificationHost.takeNotifyCalls()).length.equals(2);
+        }, () => stalledClient);
+      }));
   });
 }

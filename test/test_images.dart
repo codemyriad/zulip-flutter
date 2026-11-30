@@ -40,12 +40,14 @@ class FakeImageHttpClient extends Fake implements HttpClient {
 
 class FakeImageHttpClientRequest extends Fake implements HttpClientRequest {
   final FakeImageHttpClientResponse response = FakeImageHttpClientResponse();
+  Completer<HttpClientResponse>? responseCompleter;
 
   @override
   final FakeImageHttpHeaders headers = FakeImageHttpHeaders();
 
   @override
-  Future<HttpClientResponse> close() async => response;
+  Future<HttpClientResponse> close() =>
+    responseCompleter?.future ?? Future.value(response);
 }
 
 class FakeImageHttpHeaders extends Fake implements HttpHeaders {
