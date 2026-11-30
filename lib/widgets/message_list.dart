@@ -1083,10 +1083,10 @@ class _MessageListState extends State<MessageList> with PerAccountStoreAwareStat
 
   void _fetchMoreIfNeeded(ScrollMetrics scrollMetrics) {
     if (scrollMetrics.extentBefore < kFetchMessagesBufferPixels) {
-      model.fetchOlder();
+      unawaited(model.fetchOlder().catchError((_) {}));
     }
     if (scrollMetrics.extentAfter < kFetchMessagesBufferPixels) {
-      model.fetchNewer();
+      unawaited(model.fetchNewer().catchError((_) {}));
     }
   }
 

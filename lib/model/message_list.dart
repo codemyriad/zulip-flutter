@@ -344,6 +344,7 @@ mixin _MessageSequence {
   ///
   /// See [_cancelFetchInitial].
   Completer<void>? _fetchInitialAbort;
+  Completer<void>? _fetchMoreBackoffWake;
 
   /// The request in flight, if any,
   /// in the retry loop of [MessageListView.fetchInitial].
@@ -1123,7 +1124,9 @@ class MessageListView with ChangeNotifier, _MessageSequence {
         final conversation = message.conversation;
         return switch (conversation) {
           StreamConversation(:final streamId, :final topic) =>
-            store.isTopicVisible(streamId, topic),
+            store.isTopicVisible(streamId, topic)
+              || (store.streams[streamId] == null
+                  && store.hasMessageChannelAccess(streamId)),
           DmConversation() => !store.shouldMuteDmConversation(
             DmNarrow.ofConversation(conversation, selfUserId: store.selfUserId)),
         };
@@ -1132,7 +1135,9 @@ class MessageListView with ChangeNotifier, _MessageSequence {
         assert(message is MessageBase<StreamConversation>
                && message.conversation.streamId == channelId);
         if (message is! MessageBase<StreamConversation>) return false;
-        return store.isTopicVisibleInChannel(channelId, message.conversation.topic);
+        return store.isTopicVisibleInChannel(channelId, message.conversation.topic)
+          || (store.streams[channelId] == null
+              && store.hasMessageChannelAccess(channelId));
 
       case TopicNarrow():
         assert((narrow as TopicNarrow).containsMessage(message));
@@ -1332,7 +1337,10 @@ class MessageListView with ChangeNotifier, _MessageSequence {
         }
       } else if (store.dbActive) {
         final localStopwatch = ZulipBinding.instance.stopwatch()..start();
-        unawaited(_findLocalWindowAsync(afterFailure: false).then((found) {
+        unawaited(_findLocalWindowAsync(
+          afterFailure: false,
+          allowAnchorFallback: true,
+        ).then((found) {
           if (networkDone || initialLocalSuperseded || isStale()
               || _status != FetchingStatus.fetchInitial
               || _revalidation != RevalidationState.none) {
@@ -1340,7 +1348,7 @@ class MessageListView with ChangeNotifier, _MessageSequence {
           }
           if (found == null) return;
           final (local, usedFallback) = found;
-          if (local.chain.status != CoverageStatus.stale) {
+          if (!usedFallback && local.chain.status != CoverageStatus.stale) {
             _showLocalWindow(
               local,
               usedFallback: usedFallback,
@@ -1380,10 +1388,13 @@ class MessageListView with ChangeNotifier, _MessageSequence {
           }
         }).catchError((_) {}));
       } else {
-        final initialLocal = _findLocalWindow(afterFailure: false);
+        final initialLocal = _findLocalWindow(
+          afterFailure: false,
+          allowAnchorFallback: true,
+        );
         if (initialLocal != null) {
           final (local, usedFallback) = initialLocal;
-          if (local.chain.status != CoverageStatus.stale
+          if ((!usedFallback && local.chain.status != CoverageStatus.stale)
               || !store.connectivityMonitor.hasConnectivity) {
             _showLocalWindow(
               local,
@@ -1400,7 +1411,10 @@ class MessageListView with ChangeNotifier, _MessageSequence {
                 _fetchInitialRunLocalNow = null;
               }
               if (isStale() || _revalidation != RevalidationState.none) return;
-              final delayedLocal = _findLocalWindow(afterFailure: false);
+              final delayedLocal = _findLocalWindow(
+                afterFailure: false,
+                allowAnchorFallback: true,
+              );
               if (delayedLocal == null) return;
               _showLocalWindow(
                 delayedLocal.$1,
@@ -1612,7 +1626,10 @@ class MessageListView with ChangeNotifier, _MessageSequence {
     }
   }
 
-  (LocalWindow, bool)? _findLocalWindow({required bool afterFailure}) {
+  (LocalWindow, bool)? _findLocalWindow({
+    required bool afterFailure,
+    bool allowAnchorFallback = false,
+  }) {
     final direct = store.localWindow(
       narrow,
       anchor,
@@ -1621,7 +1638,7 @@ class MessageListView with ChangeNotifier, _MessageSequence {
       afterFailure: afterFailure,
     );
     if (direct != null) return (direct, false);
-    if (afterFailure && anchor != AnchorCode.newest) {
+    if ((afterFailure || allowAnchorFallback) && anchor != AnchorCode.newest) {
       final fallback = store.localWindow(
         narrow,
         AnchorCode.newest,
@@ -1634,7 +1651,10 @@ class MessageListView with ChangeNotifier, _MessageSequence {
     return null;
   }
 
-  Future<(LocalWindow, bool)?> _findLocalWindowAsync({required bool afterFailure}) async {
+  Future<(LocalWindow, bool)?> _findLocalWindowAsync({
+    required bool afterFailure,
+    bool allowAnchorFallback = false,
+  }) async {
     final direct = await store.localWindowAsync(
       narrow,
       anchor,
@@ -1643,7 +1663,7 @@ class MessageListView with ChangeNotifier, _MessageSequence {
       afterFailure: afterFailure,
     );
     if (direct != null) return (direct, false);
-    if (afterFailure && anchor != AnchorCode.newest) {
+    if ((afterFailure || allowAnchorFallback) && anchor != AnchorCode.newest) {
       final fallback = await store.localWindowAsync(
         narrow,
         AnchorCode.newest,
@@ -1945,6 +1965,20 @@ class MessageListView with ChangeNotifier, _MessageSequence {
   /// this aborts it, so that [fetchInitial] retries now.
   /// If the request in flight was sent otherwise,
   /// and goes on to fail, [fetchInitial] retries without waiting.
+  void _clearPaginationFailuresAndWakeBackoff() {
+    final moreWake = _fetchMoreBackoffWake;
+    _fetchMoreBackoffWake = null;
+    if (moreWake != null && !moreWake.isCompleted) {
+      moreWake.complete();
+    }
+    if (_olderPaginationFailing || _newerPaginationFailing) {
+      _olderPaginationFailing = false;
+      _newerPaginationFailing = false;
+      _syncStaleBannerTimer();
+      notifyListeners();
+    }
+  }
+
   void handleEventStreamRecovered() {
     if (_fetchInitialAttempt case final attempt?) {
       attempt.retryPromptly = true;
@@ -1953,6 +1987,7 @@ class MessageListView with ChangeNotifier, _MessageSequence {
     final wake = _fetchInitialBackoffWake;
     _fetchInitialBackoffWake = null;
     wake?.complete();
+    _clearPaginationFailuresAndWakeBackoff();
   }
 
   /// Handle a [ConnectivityMonitor.retrySignals] event:
@@ -1964,6 +1999,9 @@ class MessageListView with ChangeNotifier, _MessageSequence {
   ///
   /// Compare [UpdateMachine]'s handling of the same signal.
   void _handleConnectivityRetrySignal(void _) {
+    if (store.connectivityMonitor.hasConnectivity) {
+      _clearPaginationFailuresAndWakeBackoff();
+    }
     final attempt = _fetchInitialAttempt;
     if (attempt == null) return;
     if (attempt.connectivityCount == store.connectivityMonitor.updateCount) {
@@ -2570,9 +2608,16 @@ class MessageListView with ChangeNotifier, _MessageSequence {
             _newerPaginationFailing = store.coverageEnabled && isConnectionFailure;
           }
           _setStatus(FetchingStatus.backoff, was: FetchingStatus.fetchingMore);
+          final moreWake = _fetchMoreBackoffWake = Completer<void>();
           unawaited((_fetchBackoffMachine ??= BackoffMachine())
-            .wait().then((_) {
+            .wait(abortTrigger: moreWake.future).then((_) {
+              if (identical(_fetchMoreBackoffWake, moreWake)) {
+                _fetchMoreBackoffWake = null;
+              }
               if (_disposed || this.generation != generation) return;
+              if (moreWake.isCompleted) {
+                _fetchBackoffMachine = null;
+              }
               _setStatus(FetchingStatus.idle, was: FetchingStatus.backoff);
             }));
         } else {
@@ -2753,7 +2798,7 @@ class MessageListView with ChangeNotifier, _MessageSequence {
   /// (see [Narrow.containsMessage]).
   /// So such a view can keep claiming [haveNewest] when it's stale.
   void handleMessagesLearnedFromFetch(List<Message> newlyLearned) {
-    if (!haveNewest) return;
+    if (!haveNewest || _showingSavedMessages) return;
     final anchorId = newestFetchedMessageId;
     if (anchorId == null) {
       // A [fetchNewer] would have no message to anchor its request at.
@@ -3090,7 +3135,7 @@ class MessageListView with ChangeNotifier, _MessageSequence {
         message.localMessageId == int.parse(event.localMessageId!, radix: 10)));
       return;
     }
-    if (!haveNewest) {
+    if (!haveNewest || _showingSavedMessages) {
       if (atKnownNewest && (sentOutboxMessage != null || event.localMessageId != null)) {
         if (sentOutboxMessage != null) {
           final existingIndex = outboxMessages.indexWhere(
@@ -3110,7 +3155,7 @@ class MessageListView with ChangeNotifier, _MessageSequence {
         } else if (_revalidation == RevalidationState.none
             && !busyFetchingMore
             && newestFetchedMessageId != null) {
-          unawaited(fetchNewer());
+          unawaited(fetchNewer().catchError((_) {}));
         }
       }
       // Leave the server message itself to be found by revalidation / fetchNewer
