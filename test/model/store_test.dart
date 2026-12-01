@@ -3141,6 +3141,25 @@ void main() {
       check(connection.takeRequests()).isEmpty();
     }));
 
+    test('logout while opening the message database on cached startup', () => awaitFakeAsync((async) async {
+      prepare(expectedLoad: ExpectedLoad.persisted);
+      await globalStore.settings.setBool(BoolGlobalSetting.messageDatabase, true);
+      seed();
+      final gate = Completer<void>();
+      globalStore.backend.messageDbOpenGate = gate.future;
+      final loading = globalStore.perAccount(eg.selfAccount.id);
+      async.flushMicrotasks();
+
+      globalStore.clearCachedApiConnections();
+      await logOutAccount(globalStore, eg.selfAccount.id);
+      async.elapse(TestGlobalStore.removeAccountDuration);
+      gate.complete();
+      await check(loading).throws<AccountNotFoundException>();
+      check(connection.takeRequests()).isEmpty();
+      await globalStore.backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
+      await globalStore.backend.closeMessageDb();
+    }));
+
     test('logout while replaying stored events', () => awaitFakeAsync((async) async {
       prepare(expectedLoad: ExpectedLoad.persisted);
       seed(eventBatches: [[ChannelCreateEvent(id: 11, streams: [channel])]]);
