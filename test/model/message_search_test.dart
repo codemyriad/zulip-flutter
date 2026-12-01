@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:checks/checks.dart';
@@ -571,12 +572,24 @@ void main() {
       async.elapse(Duration.zero);
       final store2 = setup2.um.store;
 
-      // Pause SQLite read by holding `messageDbWriteGate`? No, pause a custom read via `nextMessageDbReadError` isn't a gate;
-      // use two batches or delete before read resolves. Actually `messageDbWriteGate` doesn't pause reads,
-      // wait: deleting m2 via handleEvent triggers a race buffer entry at the next microtask while writer.runRead awaits DB isolate.
+      // The search should see the deletion even while the old row is still on disk.
+      final readStarted = Completer<void>();
+      final resumeRead = Completer<void>();
+      final resumeWrite = Completer<void>();
+      final writer = setup2.global.backend.messageDbWriterForAccount(eg.selfAccount.id);
+      writer.debugBeforeRead = () async {
+        if (!readStarted.isCompleted) readStarted.complete();
+        await resumeRead.future;
+      };
+      setup2.global.backend.messageDbWriteGate = resumeWrite.future;
       final futureSearch = store2.searchSavedMessages(query: 'needle', limit: 10);
-      await store2.handleEvent(eg.deleteMessageEvent([m2]));
+      await readStarted.future;
+      final deletion = store2.handleEvent(eg.deleteMessageEvent([m2]));
+      async.flushMicrotasks();
+      resumeRead.complete();
       final res = await futureSearch;
+      resumeWrite.complete();
+      await deletion;
       check(res).isNotNull();
       check(res!.messages.map((m) => m.id)).deepEquals([10]);
 
