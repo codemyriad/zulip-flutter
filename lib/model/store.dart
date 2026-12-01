@@ -2951,11 +2951,7 @@ class UpdateMachine {
           ackEventId: data.snapshot.lastEventId,
           eventLogSkipped: skipEventLog,
         );
-        if (globalStore.getAccount(accountId) == null) {
-          assert(debugLog('Account logged out during UpdateMachine.load'));
-          store.dispose();
-          throw AccountNotFoundException();
-        }
+        throwIfNoAccount();
       }
 
       final updateMachine = UpdateMachine._(store: store,
