@@ -352,21 +352,21 @@ const _$UserSettingsFieldMap = <String, String>{
       'enable_followed_topic_push_notifications',
 };
 
-Map<String, dynamic> _$UserSettingsToJson(UserSettings instance) =>
-    <String, dynamic>{
-      'twenty_four_hour_time': TwentyFourHourTimeMode.staticToJson(
-        instance.twentyFourHourTime,
-      ),
-      'starred_message_counts': instance.starredMessageCounts,
-      'display_emoji_reaction_users': instance.displayEmojiReactionUsers,
-      'emojiset': instance.emojiset,
-      'web_inbox_show_channel_folders': instance.webInboxShowChannelFolders,
-      'presence_enabled': instance.presenceEnabled,
-      'enable_stream_push_notifications':
-          instance.enableStreamPushNotifications,
-      'enable_followed_topic_push_notifications':
-          instance.enableFollowedTopicPushNotifications,
-    };
+Map<String, dynamic> _$UserSettingsToJson(
+  UserSettings instance,
+) => <String, dynamic>{
+  'twenty_four_hour_time': TwentyFourHourTimeMode.staticToJson(
+    instance.twentyFourHourTime,
+  ),
+  'starred_message_counts': instance.starredMessageCounts,
+  'display_emoji_reaction_users': instance.displayEmojiReactionUsers,
+  'emojiset': instance.emojiset,
+  'web_inbox_show_channel_folders': instance.webInboxShowChannelFolders,
+  'presence_enabled': instance.presenceEnabled,
+  'enable_stream_push_notifications': instance.enableStreamPushNotifications,
+  'enable_followed_topic_push_notifications':
+      instance.enableFollowedTopicPushNotifications,
+};
 
 const _$EmojisetEnumMap = {
   Emojiset.google: 'google',
