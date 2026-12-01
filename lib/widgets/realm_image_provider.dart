@@ -218,6 +218,13 @@ class RealmImageProvider extends ImageProvider<RealmImageProvider> {
         // is a failure to get the image like any other.
         codec = await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
       } catch (e) {
+        if (e case NetworkImageLoadException(statusCode:
+            HttpStatus.unauthorized || HttpStatus.forbidden || HttpStatus.notFound || HttpStatus.gone)) {
+          // The server explicitly rejected this image. Discard its saved copy
+          // so a later offline request also observes that result.
+          await _tryRemove();
+          rethrow;
+        }
         if (policy == ImageDiskCachePolicy.networkFirst) {
           final cached = await _tryDecodeFromCache(decode);
           if (cached != null) {
@@ -264,11 +271,15 @@ class RealmImageProvider extends ImageProvider<RealmImageProvider> {
       return await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
     } catch (e) {
       // The entry is corrupt, perhaps from an interrupted write.
-      try {
-        await _diskCache.remove(accountId, url);
-      } catch (_) {}
+      await _tryRemove();
       return null;
     }
+  }
+
+  Future<void> _tryRemove() async {
+    try {
+      await _diskCache.remove(accountId, url);
+    } catch (_) {} // Best effort, as for other disk-cache operations.
   }
 
   Future<void> _tryStore(Uint8List bytes) async {
@@ -314,14 +325,16 @@ class RealmImageProvider extends ImageProvider<RealmImageProvider> {
           throw error;
         })
       : await responseFuture;
-    // Fall back after a gap between chunks. A large image on a slow link
-    // can take longer than the timeout while still making progress.
-    Stream<List<int>> body = mayFallBack ? response.timeout(_networkTimeout) : response;
     if (response.statusCode != HttpStatus.ok) {
-      await body.drain<void>();
+      // We already know the result. Drop the error body so a slow response
+      // does not delay a cached image or the caller's error widget.
+      unawaited(response.listen(null).cancel().catchError((Object _) {}));
       throw NetworkImageLoadException(statusCode: response.statusCode, uri: url);
     }
 
+    // Fall back after a gap between chunks. A large image on a slow link
+    // can take longer than the timeout while still making progress.
+    Stream<List<int>> body = mayFallBack ? response.timeout(_networkTimeout) : response;
     final compression = response.compressionState;
     final length = response.contentLength;
     final expected = length < 0 || compression == HttpClientResponseCompressionState.decompressed
