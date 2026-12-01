@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -212,10 +213,7 @@ class RealmImageProvider extends ImageProvider<RealmImageProvider> {
       final Uint8List bytes;
       final ui.Codec codec;
       try {
-        final fetchFuture = _fetch(chunkEvents);
-        bytes = policy == ImageDiskCachePolicy.networkFirst
-          ? await fetchFuture.timeout(const Duration(seconds: 10))
-          : await fetchFuture;
+        bytes = await _fetch(chunkEvents);
         // A response that doesn't decode, like a captive portal's login page,
         // is a failure to get the image like any other.
         codec = await decode(await ui.ImmutableBuffer.fromUint8List(bytes));
@@ -281,12 +279,11 @@ class RealmImageProvider extends ImageProvider<RealmImageProvider> {
     }
   }
 
-  // Like [NetworkImage]'s client: with `autoUncompress` false
-  // we can trust the `Content-Length` header,
-  // and [consolidateHttpClientResponseBytes] does the uncompressing.
+  static const _networkTimeout = Duration(seconds: 10);
+
   static final HttpClient _sharedHttpClient = HttpClient()
-    ..autoUncompress = false
-    ..connectionTimeout = const Duration(seconds: 10);
+    ..autoUncompress = false // Report progress in bytes transferred.
+    ..connectionTimeout = _networkTimeout;
 
   static HttpClient get _httpClient {
     HttpClient? client;
@@ -308,21 +305,42 @@ class RealmImageProvider extends ImageProvider<RealmImageProvider> {
     headers.forEach((name, value) {
       request.headers.add(name, value);
     });
-    final response = await request.close();
+    final responseFuture = request.close();
+    final mayFallBack = policy == ImageDiskCachePolicy.networkFirst;
+    final response = mayFallBack
+      ? await responseFuture.timeout(_networkTimeout, onTimeout: () {
+          final error = TimeoutException('Timed out waiting for image headers');
+          request.abort(error);
+          throw error;
+        })
+      : await responseFuture;
+    // Fall back after a gap between chunks. A large image on a slow link
+    // can take longer than the timeout while still making progress.
+    Stream<List<int>> body = mayFallBack ? response.timeout(_networkTimeout) : response;
     if (response.statusCode != HttpStatus.ok) {
-      await response.drain<List<int>>(<int>[]);
+      await body.drain<void>();
       throw NetworkImageLoadException(statusCode: response.statusCode, uri: url);
     }
 
-    final bytes = await consolidateHttpClientResponseBytes(response,
-      onBytesReceived: (cumulative, total) {
-        chunkEvents.add(ImageChunkEvent(
-          cumulativeBytesLoaded: cumulative, expectedTotalBytes: total));
-      });
-    if (bytes.lengthInBytes == 0) {
-      throw Exception('RealmImageProvider got an empty file: $url');
+    final compression = response.compressionState;
+    final length = response.contentLength;
+    final expected = length < 0 || compression == HttpClientResponseCompressionState.decompressed
+      ? null : length;
+    var received = 0;
+    body = body.map((chunk) {
+      received += chunk.length;
+      chunkEvents.add(ImageChunkEvent(cumulativeBytesLoaded: received, expectedTotalBytes: expected));
+      return chunk;
+    });
+    if (compression == HttpClientResponseCompressionState.compressed) {
+      body = gzip.decoder.bind(body);
     }
-    return bytes;
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in body) {
+      bytes.add(chunk);
+    }
+    if (bytes.isEmpty) throw Exception('RealmImageProvider got an empty file: $url');
+    return bytes.takeBytes();
   }
 
   @override
