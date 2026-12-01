@@ -141,13 +141,7 @@ void main() {
         ..content = content ?? kSolidBlueAvatar;
     }
 
-    Future<void> pumpImage(WidgetTester tester, Uri url) async {
-      await tester.pumpWidget(GlobalStoreWidget(
-        child: PerAccountStoreWidget(accountId: eg.selfAccount.id,
-          child: RealmContentNetworkImage(url,
-            errorBuilder: (_, _, _) => const Text('error',
-              textDirection: TextDirection.ltr)))));
-      await tester.pump(); // Load the store.
+    Future<void> waitForImage(WidgetTester tester) async {
       // Let the image load, from the cache or network, and decode;
       // decoding happens outside the test's fake async.
       for (int i = 0; i < 50; i++) {
@@ -157,6 +151,20 @@ void main() {
         await tester.runAsync(() => Future<void>.delayed(Duration(milliseconds: 10)));
         await tester.pump();
       }
+    }
+
+    Future<void> mountImage(WidgetTester tester, Uri url) async {
+      await tester.pumpWidget(GlobalStoreWidget(
+        child: PerAccountStoreWidget(accountId: eg.selfAccount.id,
+          child: RealmContentNetworkImage(url,
+            errorBuilder: (_, _, _) => const Text('error',
+              textDirection: TextDirection.ltr)))));
+      await tester.pump(); // Load the store.
+    }
+
+    Future<void> pumpImage(WidgetTester tester, Uri url) async {
+      await mountImage(tester, url);
+      await waitForImage(tester);
     }
 
     Future<void> prepare() async {
@@ -375,6 +383,47 @@ void main() {
       debugNetworkImageHttpClientProvider = null;
     });
 
+    testWidgets('network-first displays a slow image while the download is making progress', (tester) async {
+      await prepare();
+      prepareImageHttpClient();
+      final chunks = StreamController<List<int>>();
+      httpClient.request.response.chunks = chunks.stream;
+      await mountImage(tester, networkFirstUrl);
+      await tester.pump();
+      check(chunks.hasListener).isTrue();
+      await tester.pump(const Duration(seconds: 6));
+      chunks.add(imageBytes.sublist(0, 10));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 6));
+      chunks.add(imageBytes.sublist(10));
+      unawaited(chunks.close());
+      await waitForImage(tester);
+      checkImageShown(tester);
+      check(httpClient.requestedUrls).single.equals(networkFirstUrl);
+      check(cachedEntries()![networkFirstUrl]).isNotNull().deepEquals(imageBytes);
+      debugNetworkImageHttpClientProvider = null;
+    });
+
+    testWidgets('network-first cancels a stalled image body and displays the saved copy', (tester) async {
+      await prepare();
+      prepareImageHttpClient();
+      await putCached(networkFirstUrl, imageBytes);
+      final chunks = StreamController<List<int>>();
+      httpClient.request.response.chunks = chunks.stream;
+      await mountImage(tester, networkFirstUrl);
+      await tester.pump();
+      check(chunks.hasListener).isTrue();
+
+      chunks.add(imageBytes.sublist(0, 10));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 11));
+      await waitForImage(tester);
+      checkImageShown(tester);
+      check(chunks.hasListener).isFalse();
+      unawaited(chunks.close());
+      debugNetworkImageHttpClientProvider = null;
+    });
+
     testWidgets('network-first falls back to disk cache when response stalls past timeout', (tester) async {
       await prepare();
       final stalledHttpClient = FakeImageHttpClient();
@@ -382,18 +431,10 @@ void main() {
       debugNetworkImageHttpClientProvider = () => stalledHttpClient;
 
       await putCached(networkFirstUrl, imageBytes);
-      await tester.pumpWidget(GlobalStoreWidget(
-        child: PerAccountStoreWidget(accountId: eg.selfAccount.id,
-          child: RealmContentNetworkImage(networkFirstUrl))));
-      await tester.pump();
+      await mountImage(tester, networkFirstUrl);
       await tester.pump();
       await tester.pump(const Duration(seconds: 11));
-      for (int i = 0; i < 50; i++) {
-        final rawImages = tester.widgetList<RawImage>(find.byType(RawImage));
-        if (rawImages.any((w) => w.image != null)) break;
-        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
-        await tester.pump();
-      }
+      await waitForImage(tester);
       checkImageShown(tester);
       debugNetworkImageHttpClientProvider = null;
     });

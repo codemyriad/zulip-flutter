@@ -46,6 +46,14 @@ class FakeImageHttpClientRequest extends Fake implements HttpClientRequest {
   final FakeImageHttpHeaders headers = FakeImageHttpHeaders();
 
   @override
+  void abort([Object? exception, StackTrace? stackTrace]) {
+    final pending = responseCompleter;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(exception ?? const HttpException('aborted'), stackTrace);
+    }
+  }
+
+  @override
   Future<HttpClientResponse> close() =>
     responseCompleter?.future ?? Future.value(response);
 }
@@ -59,11 +67,12 @@ class FakeImageHttpHeaders extends Fake implements HttpHeaders {
   }
 }
 
-class FakeImageHttpClientResponse extends Fake implements HttpClientResponse {
+class FakeImageHttpClientResponse extends Stream<List<int>> with Fake implements HttpClientResponse {
   @override
   int statusCode = HttpStatus.ok;
 
   late List<int> content;
+  Stream<List<int>>? chunks;
 
   @override
   int get contentLength => content.length;
@@ -73,7 +82,7 @@ class FakeImageHttpClientResponse extends Fake implements HttpClientResponse {
 
   @override
   StreamSubscription<List<int>> listen(void Function(List<int> event)? onData, {Function? onError, void Function()? onDone, bool? cancelOnError}) {
-    return Stream.value(content).listen(
+    return (chunks ?? Stream.value(content)).listen(
       onData, onDone: onDone, onError: onError, cancelOnError: cancelOnError);
   }
 }
