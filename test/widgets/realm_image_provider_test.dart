@@ -248,6 +248,19 @@ void main() {
       debugNetworkImageHttpClientProvider = null;
     });
 
+    for (final status in [HttpStatus.unauthorized, HttpStatus.forbidden, HttpStatus.notFound, HttpStatus.gone]) {
+      testWidgets('network-first, HTTP $status: discard the saved image', (tester) async {
+        await prepare();
+        prepareImageHttpClient(statusCode: status, content: []);
+        await putCached(networkFirstUrl, imageBytes);
+
+        await pumpImage(tester, networkFirstUrl);
+        check(findError).findsOne();
+        check(cachedEntries()?[networkFirstUrl]).isNull();
+        debugNetworkImageHttpClientProvider = null;
+      });
+    }
+
     testWidgets('network-first, response not an image: show cached', (tester) async {
       // As from a captive portal, which answers with its login page.
       await prepare();
