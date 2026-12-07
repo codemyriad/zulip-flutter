@@ -159,6 +159,10 @@ abstract class GlobalStoreBackend {
   /// snapshots intact.
   Future<void> doWipeAllMessageCache();
 
+  /// Whether an underlying [MessageDatabase] already exists and may contain
+  /// persisted pending outbound actions even when message caching is disabled.
+  Future<bool> hasExistingMessageDatabase();
+
   /// The per-account serialized writer for [MessageDatabase].
   MessageDbWriter messageDbWriterForAccount(int accountId);
 
@@ -236,8 +240,11 @@ abstract class GlobalStore extends ChangeNotifier {
         if (store.disposed) continue;
         final um = store.updateMachine;
         if (um != null) {
-          unawaited(store.initMessageDbFromRegister(lastEventId: um.lastEventId)
-            .then((_) => um.maybePrefetchUnreadNotifications()));
+          unawaited(store.initMessageDbFromRegister(
+            lastEventId: um.lastEventId,
+            fromFreshSnapshot: false,
+            applySentOverlays: false,
+          ).then((_) => um.maybePrefetchUnreadNotifications()));
         } else {
           store.debugSetCoverageEnabled(true);
         }
@@ -607,6 +614,7 @@ abstract class GlobalStore extends ChangeNotifier {
       return store;
     } finally {
       unawaited(_perAccountStoresLoading.remove(accountId));
+      _maybeStartPendingMarkReadReconcileReload(accountId);
     }
   }
 
@@ -627,22 +635,64 @@ abstract class GlobalStore extends ChangeNotifier {
       if (identical(_reloadingPerAccountStores[accountId], reloadFuture)) {
         unawaited(_reloadingPerAccountStores.remove(accountId));
       }
+      _maybeStartPendingMarkReadReconcileReload(accountId);
     }
+  }
+
+  /// Accounts where a background mark-as-read request received a permanent 4xx
+  /// rejection while the account's store was mid-load or mid-reload, so a fresh
+  /// reload is scheduled as soon as installation completes.
+  final Set<int> _pendingMarkReadReconcileReloadAccounts = {};
+
+  void _requestMarkReadReconcileReload(int accountId) {
+    if (_disposed || !_accounts.containsKey(accountId)) return;
+    if (_perAccountStoresLoading.containsKey(accountId)
+        || _reloadingPerAccountStores.containsKey(accountId)
+        || !_perAccountStores.containsKey(accountId)) {
+      _pendingMarkReadReconcileReloadAccounts.add(accountId);
+      return;
+    }
+    _pendingMarkReadReconcileReloadAccounts.remove(accountId);
+    unawaited(_reloadPerAccount(accountId).catchError((_) {}));
+  }
+
+  void _maybeStartPendingMarkReadReconcileReload(int accountId) {
+    if (_disposed
+        || !_pendingMarkReadReconcileReloadAccounts.contains(accountId)
+        || !_accounts.containsKey(accountId)
+        || !_perAccountStores.containsKey(accountId)
+        || _perAccountStoresLoading.containsKey(accountId)
+        || _reloadingPerAccountStores.containsKey(accountId)) {
+      return;
+    }
+    Future<void>.microtask(() {
+      if (_disposed
+          || !_pendingMarkReadReconcileReloadAccounts.contains(accountId)
+          || !_accounts.containsKey(accountId)) {
+        return;
+      }
+      if (!_perAccountStores.containsKey(accountId)
+          || _perAccountStoresLoading.containsKey(accountId)
+          || _reloadingPerAccountStores.containsKey(accountId)) {
+        // Another load or reload started before this microtask ran; keep the
+        // flag in `_pendingMarkReadReconcileReloadAccounts` so that load's
+        // `finally` block triggers the follow-up reconcile reload.
+        return;
+      }
+      _pendingMarkReadReconcileReloadAccounts.remove(accountId);
+      unawaited(_reloadPerAccount(accountId).catchError((_) {}));
+    });
   }
 
   void _setPerAccount(int accountId, PerAccountStore store) {
     final oldStore = _perAccountStores[accountId];
     oldStore?._messages.handOffOutboxMessagesTo(store._messages);
-    final pendingMarkRead = oldStore?._messages.takePendingMarkReadIds() ?? const [];
-    final stillUnread = pendingMarkRead
-      .where((id) => store.unreads.isUnread(id) ?? true)
-      .toList();
+    final restorePendingMarkRead =
+      oldStore?._messages.preparePendingMarkReadHandoffTo(store._messages);
     _perAccountStores[accountId] = store;
     notifyListeners();
     oldStore?.dispose();
-    if (stillUnread.isNotEmpty) {
-      store._messages.enqueueCarriedOverMarkReadIds(stillUnread);
-    }
+    restorePendingMarkRead?.call();
   }
 
   /// Load per-account data for the given account, unconditionally.
@@ -898,6 +948,7 @@ abstract class GlobalStore extends ChangeNotifier {
     unawaited(_perAccountStoresLoading.remove(accountId));
     unawaited(_reloadingPerAccountStores.remove(accountId));
     _pendingNotifPrefetchesByAccount.remove(accountId);
+    _pendingMarkReadReconcileReloadAccounts.remove(accountId);
     pushKeys.removeAccount(accountId);
     ZulipBinding.instance.clearMemoryImageCache();
     unawaited(ZulipBinding.instance.imageDiskCache.removeAccount(accountId)
@@ -1158,7 +1209,10 @@ class PerAccountStore extends PerAccountStoreBase with
       userMap: userMap);
     final channels = ChannelStoreImpl(users: users,
       initialSnapshot: initialSnapshot);
+    final unreads = Unreads(core: core, channelStore: channels,
+      initial: initialSnapshot.unreadMsgs);
     final messages = MessageStoreImpl(channels: channels,
+      unreads: unreads,
       initialStarredMessages: initialSnapshot.starredMessages,
       // On an event queue used by an earlier run of the app,
       // local message IDs counting up from 1 might collide with ones
@@ -1169,8 +1223,10 @@ class PerAccountStore extends PerAccountStoreBase with
         ? ZulipBinding.instance.utcNow().millisecondsSinceEpoch : 1,
       initialMaxMessageId: initialSnapshot.maxMessageId,
       coverageEnabled: !persisted
-        && globalStore.settings.getBool(BoolGlobalSetting.messageDatabase));
-    return PerAccountStore._(
+        && globalStore.settings.getBool(BoolGlobalSetting.messageDatabase),
+      pendingMarkReadWriter: globalStore._backend.messageDbWriterForAccount(accountId),
+      pendingMarkReadAccountId: accountId);
+    final store = PerAccountStore._(
       core: core,
       groups: groups,
       realm: realm,
@@ -1190,8 +1246,7 @@ class PerAccountStore extends PerAccountStoreBase with
       channels: channels,
       topics: Topics(core: core, onTopicsFetched: messages.saveChannelTopics),
       messages: messages,
-      unreads: Unreads(core: core, channelStore: channels,
-        initial: initialSnapshot.unreadMsgs),
+      unreads: unreads,
       recentDmConversationsView: RecentDmConversationsView(core: core,
         initial: initialSnapshot.recentPrivateConversations),
       recentSenders: RecentSenders(),
@@ -1200,6 +1255,19 @@ class PerAccountStore extends PerAccountStoreBase with
           DmNarrow.withUsers(conv.userIds, selfUserId: core.selfUserId),
       },
     );
+    messages.currentEventCursorInfo = () {
+      final um = store.updateMachine;
+      final baseId = um?.lastEventId ?? initialSnapshot.lastEventId;
+      return (
+        queueId: core.queueId,
+        lastEventId: math.max(baseId, messages.dispatchedEventCursorId),
+      );
+    };
+    messages.onPermanentMarkReadRejection = () {
+      if (store.disposed || globalStore._disposed) return;
+      globalStore._requestMarkReadReconcileReload(accountId);
+    };
+    return store;
   }
 
   PerAccountStore._({
@@ -1390,6 +1458,8 @@ class PerAccountStore extends PerAccountStoreBase with
 
   Future<void> initMessageDbFromRegister({
     required int lastEventId,
+    bool fromFreshSnapshot = true,
+    bool applySentOverlays = true,
   }) async {
     final account = _globalStore.getAccount(accountId);
     if (account == null) return;
@@ -1406,12 +1476,18 @@ class PerAccountStore extends PerAccountStoreBase with
       queueId: queueId,
       lastEventId: lastEventId,
       listedDmLatestIds: listedDmLatestIds,
+      fromFreshSnapshot: fromFreshSnapshot,
+      applySentOverlays: applySentOverlays,
     );
   }
 
   Future<void> initMessageDbFromPersisted({
     required int ackEventId,
     bool eventLogSkipped = false,
+    Map<int, int> replayedRemoveReadMaxEventIds = const {},
+    Map<int, int> replayedStarredAddMaxEventIds = const {},
+    Map<int, int> replayedMentionAddMaxEventIds = const {},
+    List<({int origStreamId, int streamId, String topicKey, int eventId, List<int> messageIds})> replayedMovesIntoScope = const [],
   }) async {
     final account = _globalStore.getAccount(accountId);
     if (account == null) return;
@@ -1423,6 +1499,34 @@ class PerAccountStore extends PerAccountStoreBase with
       queueId: queueId,
       ackEventId: ackEventId,
       eventLogSkipped: eventLogSkipped,
+      replayedRemoveReadMaxEventIds: replayedRemoveReadMaxEventIds,
+      replayedStarredAddMaxEventIds: replayedStarredAddMaxEventIds,
+      replayedMentionAddMaxEventIds: replayedMentionAddMaxEventIds,
+      replayedMovesIntoScope: replayedMovesIntoScope,
+    );
+  }
+
+  Future<void> initPendingMarkReadOnly({
+    required bool fromFreshSnapshot,
+    bool applySentOverlays = true,
+    Map<int, int> replayedRemoveReadMaxEventIds = const {},
+    Map<int, int> replayedStarredAddMaxEventIds = const {},
+    Map<int, int> replayedMentionAddMaxEventIds = const {},
+    List<({int origStreamId, int streamId, String topicKey, int eventId, List<int> messageIds})> replayedMovesIntoScope = const [],
+  }) async {
+    final account = _globalStore.getAccount(accountId);
+    if (account == null) return;
+    await _messages.initPendingMarkReadOnly(
+      writer: _globalStore._backend.messageDbWriterForAccount(accountId),
+      accountId: accountId,
+      fromFreshSnapshot: fromFreshSnapshot,
+      applySentOverlays: applySentOverlays,
+      persistedQueueId: fromFreshSnapshot ? null : queueId,
+      hasExistingDatabase: _globalStore._backend.hasExistingMessageDatabase,
+      replayedRemoveReadMaxEventIds: replayedRemoveReadMaxEventIds,
+      replayedStarredAddMaxEventIds: replayedStarredAddMaxEventIds,
+      replayedMentionAddMaxEventIds: replayedMentionAddMaxEventIds,
+      replayedMovesIntoScope: replayedMovesIntoScope,
     );
   }
 
@@ -2378,6 +2482,13 @@ class LiveGlobalStoreBackend implements GlobalStoreBackend {
   }
 
   @override
+  Future<bool> hasExistingMessageDatabase() async {
+    if (_messageDb != null) return true;
+    final dbFile = await messageDatabaseFile(createDir: false);
+    return dbFile.exists();
+  }
+
+  @override
   Future<void> doWipeAllMessageCache() async {
     final dbFile = await messageDatabaseFile(createDir: false);
     if (_messageDb == null && !await dbFile.exists()) return;
@@ -2743,6 +2854,13 @@ class UpdateMachine {
 
   UpdateMachine._({required this.store, required this.lastEventId}) {
     store.updateMachine = this;
+    store._messages.persistedEventBridgeInfo = () => _serverSnapshotStored != null
+      ? (queueId: store.queueId, lastEventId: lastEventId)
+      : null;
+    store._messages.onPermanentMarkReadRejection = () {
+      if (_disposed || store.disposed) return;
+      store._globalStore._requestMarkReadReconcileReload(store.accountId);
+    };
   }
 
   /// Load data for the given account from the server,
@@ -2830,11 +2948,14 @@ class UpdateMachine {
       await store.initMessageDbFromRegister(
         lastEventId: initialSnapshot.lastEventId,
       );
-      if (globalStore.getAccount(accountId) == null) {
-        assert(debugLog('Account logged out during UpdateMachine.load'));
-        store.dispose();
-        throw AccountNotFoundException();
-      }
+    } else {
+      await store.initPendingMarkReadOnly(fromFreshSnapshot: true)
+        .timeout(const Duration(seconds: 3), onTimeout: () {});
+    }
+    if (globalStore.getAccount(accountId) == null) {
+      assert(debugLog('Account logged out during UpdateMachine.load'));
+      store.dispose();
+      throw AccountNotFoundException();
     }
     final updateMachine = UpdateMachine.fromInitialSnapshot(
       store: store, initialSnapshot: initialSnapshot);
@@ -2916,6 +3037,10 @@ class UpdateMachine {
         replaceImmediately = true;
       }
       final eventBatches = <List<Event>>[];
+      final replayedRemoveReadMaxEventIds = <int, int>{};
+      final replayedStarredAddMaxEventIds = <int, int>{};
+      final replayedMentionAddMaxEventIds = <int, int>{};
+      final replayedMovesIntoScope = <({int origStreamId, int streamId, String topicKey, int eventId, List<int> messageIds})>[];
       if (!skipEventLog) {
         for (final batch in data.eventBatches) {
           final rawEvents = (jsonUtf8Decoder.convert(batch.data) as List<dynamic>)
@@ -2923,7 +3048,50 @@ class UpdateMachine {
           replaceImmediately |= _requiresFreshSnapshot(rawEvents,
             zulipVersion: initialSnapshot.zulipVersion,
             zulipFeatureLevel: initialSnapshot.zulipFeatureLevel);
-          eventBatches.add(rawEvents.map(Event.fromJson).toList());
+          final parsedBatch = rawEvents.map(Event.fromJson).toList();
+          for (final ev in parsedBatch) {
+            if (ev is UpdateMessageFlagsRemoveEvent && ev.flag == MessageFlag.read) {
+              for (final id in ev.messages) {
+                final prev = replayedRemoveReadMaxEventIds[id];
+                if (prev == null || ev.id > prev) {
+                  replayedRemoveReadMaxEventIds[id] = ev.id;
+                }
+              }
+            } else if (ev is UpdateMessageFlagsAddEvent && ev.flag == MessageFlag.starred) {
+              for (final id in ev.messages) {
+                final prev = replayedStarredAddMaxEventIds[id];
+                if (prev == null || ev.id > prev) {
+                  replayedStarredAddMaxEventIds[id] = ev.id;
+                }
+              }
+            } else if (ev is UpdateMessageFlagsAddEvent && ev.flag.isMentionFlag) {
+              for (final id in ev.messages) {
+                final prev = replayedMentionAddMaxEventIds[id];
+                if (prev == null || ev.id > prev) {
+                  replayedMentionAddMaxEventIds[id] = ev.id;
+                }
+              }
+            } else if (ev is UpdateMessageEvent) {
+              if (!ev.flags.contains(MessageFlag.read)
+                  && ev.flags.any((flag) => flag.isMentionFlag)) {
+                final prev = replayedMentionAddMaxEventIds[ev.messageId];
+                if (prev == null || ev.id > prev) {
+                  replayedMentionAddMaxEventIds[ev.messageId] = ev.id;
+                }
+              }
+              if (ev.moveData != null && ev.messageIds.isNotEmpty) {
+                final md = ev.moveData!;
+                replayedMovesIntoScope.add((
+                  origStreamId: md.origStreamId,
+                  streamId: md.newStreamId,
+                  topicKey: serverTopicFold(md.newTopic.apiName),
+                  eventId: ev.id,
+                  messageIds: ev.messageIds,
+                ));
+              }
+            }
+          }
+          eventBatches.add(parsedBatch);
         }
       }
 
@@ -2938,19 +3106,54 @@ class UpdateMachine {
         persisted: true,
       );
       store._setConfirmed(false);
+      // Show that the data may be stale, and make the first poll quick.
+      // Set this before restoring persisted pending mark-read work so the flush
+      // loop stays paused until the first poll catches up (or replaces the store).
+      store.isRecoveringEventStream = true;
+      // Track the live event cursor during stored event-batch replay so any
+      // code inspecting `currentEventCursorInfo` sees the replayed position,
+      // and update it to the final persisted cursor when replay finishes.
+      int replayEventCursor = initialSnapshot.lastEventId;
+      store._messages.currentEventCursorInfo = () {
+        final um = store!.updateMachine;
+        final baseId = um?.lastEventId ?? replayEventCursor;
+        return (
+          queueId: store.queueId,
+          lastEventId: math.max(baseId, store._messages.dispatchedEventCursorId),
+        );
+      };
       store._setReplayingEvents(true);
       for (final batch in eventBatches) {
+        if (batch.isNotEmpty) {
+          replayEventCursor = batch.last.id;
+        }
         await store.handleEventBatch(batch, lastEventId: null);
         // Let the UI stay responsive.
         await Future<void>.delayed(Duration.zero);
         throwIfNoAccount();
       }
       store._setReplayingEvents(false);
+      replayEventCursor = skipEventLog
+        ? initialSnapshot.lastEventId
+        : data.snapshot.lastEventId;
       if (globalStore.settings.getBool(BoolGlobalSetting.messageDatabase)) {
         await store.initMessageDbFromPersisted(
           ackEventId: data.snapshot.lastEventId,
           eventLogSkipped: skipEventLog,
+          replayedRemoveReadMaxEventIds: replayedRemoveReadMaxEventIds,
+          replayedStarredAddMaxEventIds: replayedStarredAddMaxEventIds,
+          replayedMentionAddMaxEventIds: replayedMentionAddMaxEventIds,
+          replayedMovesIntoScope: replayedMovesIntoScope,
         );
+        throwIfNoAccount();
+      } else {
+        await store.initPendingMarkReadOnly(
+          fromFreshSnapshot: false,
+          replayedRemoveReadMaxEventIds: replayedRemoveReadMaxEventIds,
+          replayedStarredAddMaxEventIds: replayedStarredAddMaxEventIds,
+          replayedMentionAddMaxEventIds: replayedMentionAddMaxEventIds,
+          replayedMovesIntoScope: replayedMovesIntoScope,
+        ).timeout(const Duration(seconds: 3), onTimeout: () {});
         throwIfNoAccount();
       }
 
@@ -2968,8 +3171,6 @@ class UpdateMachine {
       } else {
         updateMachine._eventQueueUnconfirmed = true;
       }
-      // Show that the data may be stale, and make the first poll quick.
-      store.isRecoveringEventStream = true;
       updateMachine.poll();
       if (!replaceImmediately) {
         // (If replacing, the replacement store will do these.)
@@ -3368,111 +3569,123 @@ class UpdateMachine {
         }
         final wasRecoveringOrUnconfirmed =
           store.isRecoveringEventStream || _eventQueueUnconfirmed;
-        _clearPollErrors();
-
-        final events = result.events;
-        Uint8List? eventLogData;
-        var truncateEventLog = false;
-        Future<bool> Function(MessageDatabase db)? commitEventLogInTxn;
-        if (events.isNotEmpty && _serverSnapshotStored != null && store.dbActive) {
-          if (await _serverSnapshotStored!) {
-            if (_disposed) return;
-            final batchLastEventId = events.last.id;
-            if (!_storedEventLogTruncated) {
-              final rawEvents = (result.rawEvents
-                    ?? [for (final e in events) e.toJson()])
-                .where((event) => !_ephemeralEventTypes.contains(event['type']))
-                .toList();
-              if (rawEvents.isNotEmpty) {
-                eventLogData = utf8.encode(jsonEncode(rawEvents));
-              }
-            }
-            truncateEventLog = !_storedEventLogTruncated
-              && (_isEventLogTooLong(batchLastEventId - _storedSnapshotLastEventId)
-                  || _isEventLogTooBig(_storedEventBatchesSize + (eventLogData?.length ?? 0),
-                       snapshotSize: _storedSnapshotSize));
-            commitEventLogInTxn = (MessageDatabase db) {
-              return store._globalStore._backend.commitServerEventsInMessageDbTxn(
-                db,
-                store.accountId,
-                queueId: store.queueId,
-                lastEventId: batchLastEventId,
-                data: eventLogData,
-                truncate: truncateEventLog,
-              );
-            };
-          } else {
-            if (_disposed) return;
-            _serverSnapshotStored = null;
-          }
-        }
-        var eventLogOutcome = EventLogCommitOutcome.notAttempted;
-        await store._handleEventBatch(
-          events,
-          lastEventId: events.isNotEmpty ? events.last.id : null,
-          rawEvents: result.rawEvents,
-          skipTypingEvents: _eventQueueUnconfirmed,
-          commitEventLogInTxn: commitEventLogInTxn,
-          onEventLogCommitResult: (v) {
-            eventLogOutcome = v;
-          },
-        );
-        if (_disposed) return;
-        if (events.isNotEmpty) {
-          switch (eventLogOutcome) {
-            case EventLogCommitOutcome.committed:
-              if (truncateEventLog) {
-                _storedEventLogTruncated = true;
-                _storedEventBatchesSize = 0;
-              } else {
-                _storedEventBatchesSize += eventLogData?.length ?? 0;
-              }
-            case EventLogCommitOutcome.rejected:
-              _serverSnapshotStored = null;
-            case EventLogCommitOutcome.failed:
-              _serverSnapshotStored = null;
-              // The stored data lacks these events, which the server will now forget.
-              try {
-                await store._globalStore._backend.doClearServerData(store.accountId);
-              } catch (e) {
-                assert(debugLog('Error clearing server data: $e')); // TODO(log)
-              }
-              if (_disposed) return;
-            case EventLogCommitOutcome.notAttempted:
-              if (_serverSnapshotStored != null) {
-                await _appendServerEvents(result);
-                if (_disposed) return;
-              }
-          }
-          lastEventId = events.last.id;
-        }
-        if (_eventQueueUnconfirmed) {
-          _eventQueueUnconfirmed = false;
-          store._setConfirmed(true);
-          // These are the events from while the app wasn't running.
-          // Check them as [_loadPersisted] checked the stored ones.
-          // (If the app quits before the replacement is done,
-          // the next start finds these events stored, and replaces then.)
-          if (_requiresFreshSnapshot(result.rawEvents ?? const [],
-                zulipVersion: store.zulipVersion,
-                zulipFeatureLevel: store.zulipFeatureLevel)) {
-            throw _ReplaceImmediatelyException();
-          }
-          // Now the store's data about this device is up to date.
-          store.pushDevices.start();
-        }
         if (wasRecoveringOrUnconfirmed) {
-          unawaited(maybePrefetchUnreadNotifications());
-        } else if (debugEnablePrefetchUnreadNotifications && events.isNotEmpty) {
-          final eventMessages = [
-            for (final event in events)
-              if (event is MessageEvent) event.message,
-          ];
-          if (eventMessages.isNotEmpty) {
-            unawaited(store.prefetchNotifiableEventMessages(
-              eventMessages,
-              shouldContinue: () => !_disposed,
-            ));
+          store._messages.setMarkReadFlushPausedForPollCatchUp(true);
+        }
+        try {
+          _clearPollErrors();
+
+          final events = result.events;
+          Uint8List? eventLogData;
+          var truncateEventLog = false;
+          Future<bool> Function(MessageDatabase db)? commitEventLogInTxn;
+          if (events.isNotEmpty && _serverSnapshotStored != null && store.dbActive) {
+            if (await _serverSnapshotStored!) {
+              if (_disposed) return;
+              final batchLastEventId = events.last.id;
+              if (!_storedEventLogTruncated) {
+                final rawEvents = (result.rawEvents
+                      ?? [for (final e in events) e.toJson()])
+                  .where((event) => !_ephemeralEventTypes.contains(event['type']))
+                  .toList();
+                if (rawEvents.isNotEmpty) {
+                  eventLogData = utf8.encode(jsonEncode(rawEvents));
+                }
+              }
+              truncateEventLog = !_storedEventLogTruncated
+                && (_isEventLogTooLong(batchLastEventId - _storedSnapshotLastEventId)
+                    || _isEventLogTooBig(_storedEventBatchesSize + (eventLogData?.length ?? 0),
+                         snapshotSize: _storedSnapshotSize));
+              commitEventLogInTxn = (MessageDatabase db) {
+                return store._globalStore._backend.commitServerEventsInMessageDbTxn(
+                  db,
+                  store.accountId,
+                  queueId: store.queueId,
+                  lastEventId: batchLastEventId,
+                  data: eventLogData,
+                  truncate: truncateEventLog,
+                );
+              };
+            } else {
+              if (_disposed) return;
+              _serverSnapshotStored = null;
+            }
+          }
+          var eventLogOutcome = EventLogCommitOutcome.notAttempted;
+          await store._handleEventBatch(
+            events,
+            lastEventId: events.isNotEmpty ? events.last.id : null,
+            rawEvents: result.rawEvents,
+            skipTypingEvents: _eventQueueUnconfirmed,
+            commitEventLogInTxn: commitEventLogInTxn,
+            onEventLogCommitResult: (v) {
+              eventLogOutcome = v;
+            },
+          );
+          if (_disposed) return;
+          if (events.isNotEmpty) {
+            switch (eventLogOutcome) {
+              case EventLogCommitOutcome.committed:
+                if (truncateEventLog) {
+                  _storedEventLogTruncated = true;
+                  _storedEventBatchesSize = 0;
+                } else {
+                  _storedEventBatchesSize += eventLogData?.length ?? 0;
+                }
+              case EventLogCommitOutcome.rejected:
+                _serverSnapshotStored = null;
+              case EventLogCommitOutcome.failed:
+                _serverSnapshotStored = null;
+                // The stored data lacks these events, which the server will now forget.
+                try {
+                  await store._globalStore._backend.doClearServerData(store.accountId);
+                } catch (e) {
+                  assert(debugLog('Error clearing server data: $e')); // TODO(log)
+                }
+                if (_disposed) return;
+              case EventLogCommitOutcome.notAttempted:
+                if (_serverSnapshotStored != null) {
+                  await _appendServerEvents(result);
+                  if (_disposed) return;
+                }
+            }
+            lastEventId = events.last.id;
+          }
+          if (_eventQueueUnconfirmed) {
+            _eventQueueUnconfirmed = false;
+            store._setConfirmed(true);
+            // These are the events from while the app wasn't running.
+            // Check them as [_loadPersisted] checked the stored ones.
+            // (If the app quits before the replacement is done,
+            // the next start finds these events stored, and replaces then.)
+            if (_requiresFreshSnapshot(result.rawEvents ?? const [],
+                  zulipVersion: store.zulipVersion,
+                  zulipFeatureLevel: store.zulipFeatureLevel)) {
+              throw _ReplaceImmediatelyException();
+            }
+            // Now the store's data about this device is up to date.
+            store.pushDevices.start();
+          }
+          if (wasRecoveringOrUnconfirmed) {
+            store._messages.setMarkReadFlushPausedForPollCatchUp(false);
+          }
+          if (wasRecoveringOrUnconfirmed) {
+            unawaited(maybePrefetchUnreadNotifications());
+          } else if (debugEnablePrefetchUnreadNotifications && events.isNotEmpty) {
+            final eventMessages = [
+              for (final event in events)
+                if (event is MessageEvent) event.message,
+            ];
+            if (eventMessages.isNotEmpty) {
+              unawaited(store.prefetchNotifiableEventMessages(
+                eventMessages,
+                shouldContinue: () => !_disposed,
+              ));
+            }
+          }
+        } finally {
+          if (!_disposed && !store.isRecoveringEventStream) {
+            store._messages.setMarkReadFlushPausedForPollCatchUp(false);
           }
         }
       }
@@ -3528,6 +3741,8 @@ class UpdateMachine {
     final timestamp = ZulipBinding.instance.utcNow().millisecondsSinceEpoch ~/ 1000;
     _serverSnapshotStored = () async {
       try {
+        final restoreOk = await store._messages.awaitPendingMarkReadRestoreCommitted();
+        if (!restoreOk) return false;
         final packageInfo = await ZulipBinding.instance.packageInfo;
         if (packageInfo == null || _disposed || store.disposed) return false;
         final snapshot = ServerSnapshot(

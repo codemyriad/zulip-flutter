@@ -67,6 +67,7 @@ Future<void> applyMessageEffectToDb(
     case ContentEffect(
       :final messageId,
       :final flags,
+      :final preserveExistingReadInDb,
       :final editState,
       :final renderedContent,
       :final isMeMessage,
@@ -76,6 +77,7 @@ Future<void> applyMessageEffectToDb(
         accountId: accountId,
         messageId: messageId,
         flags: flags,
+        preserveExistingReadInDb: preserveExistingReadInDb,
         editState: editState,
         renderedContent: renderedContent,
         isMeMessage: isMeMessage,
@@ -432,12 +434,13 @@ Future<void> _applyContentEffect(
   required int accountId,
   required int messageId,
   required List<MessageFlag> flags,
+  required bool preserveExistingReadInDb,
   required MessageEditState? editState,
   required String? renderedContent,
   required bool? isMeMessage,
 }) async {
   final existing = await db.customSelect(
-    'SELECT body_bytes FROM stored_messages WHERE account_id = ? AND id = ?',
+    'SELECT body_bytes, flags FROM stored_messages WHERE account_id = ? AND id = ?',
     variables: [Variable.withInt(accountId), Variable.withInt(messageId)],
   ).getSingleOrNull();
   if (existing == null) return;
@@ -451,6 +454,9 @@ Future<void> _applyContentEffect(
       final bit = StoredMessageFlags.bitByName[flag.toJson()];
       if (bit != null) knownMask |= bit;
     }
+  }
+  if (preserveExistingReadInDb) {
+    knownMask |= existing.read<int>('flags') & StoredMessageFlags.read;
   }
 
   await db.customUpdate(

@@ -2113,14 +2113,14 @@ void main() {
         check(store.unreads.oldUnreadsMissing).isFalse();
       });
 
-      testWidgets('catch-all api errors', (tester) async {
+      testWidgets('permanent api errors show error dialog', (tester) async {
         final zulipLocalizations = GlobalLocalizations.zulipLocalizations;
         const narrow = CombinedFeedNarrow();
         await setupMessageListPage(tester,
           narrow: narrow, messages: [message], unreadMsgs: unreadMsgs);
         check(isMarkAsReadButtonVisible(tester)).isTrue();
 
-        connection.prepare(httpException: http.ClientException('Oops'));
+        connection.prepare(apiException: eg.apiBadRequest(message: 'Invalid narrow'));
         await tester.tap(find.byType(MarkAsReadWidget));
         await tester.pump();
         final unreadCount = store.unreads.countInCombinedFeedNarrow();
@@ -2129,7 +2129,209 @@ void main() {
         await tester.pumpAndSettle();
         checkErrorDialog(tester,
           expectedTitle: zulipLocalizations.errorMarkAsReadFailedTitle,
-          expectedMessage: 'NetworkException: Oops (ClientException: Oops)');
+          expectedMessage: zulipLocalizations.errorServerMessage('Invalid narrow'));
+      });
+
+      testWidgets('offline tap marks narrow as read locally without error dialog and queues sync', (tester) async {
+        BackoffMachine.debugDuration = const Duration(seconds: 5);
+        addTearDown(() => BackoffMachine.debugDuration = null);
+
+        final narrow = TopicNarrow.ofMessage(message);
+        await setupMessageListPage(tester,
+          narrow: narrow, messages: [message], unreadMsgs: unreadMsgs);
+        check(isMarkAsReadButtonVisible(tester)).isTrue();
+
+        store.connectivityMonitor;
+        await tester.pump();
+        testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
+        await tester.pump();
+
+        await tester.tap(find.byType(MarkAsReadWidget));
+        await tester.pumpAndSettle();
+
+        checkNoDialog(tester);
+        check(isMarkAsReadButtonVisible(tester)).isFalse();
+        check(store.unreads.countInNarrow(narrow)).equals(0);
+        check(store.messages[message.id]!.flags).contains(MessageFlag.read);
+
+        connection.takeRequests();
+        connection.prepare(json: UpdateMessageFlagsResult(messages: [message.id]).toJson());
+        testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+        await tester.pump(Duration.zero);
+        check(connection.takeRequests()).single.isA<http.Request>()
+          ..method.equals('POST')
+          ..url.path.equals('/api/v1/messages/flags')
+          ..bodyFields.deepEquals({
+            'messages': jsonEncode([message.id]),
+            'op': 'add',
+            'flag': 'read',
+          });
+        await tester.pump(const Duration(seconds: 10));
+      });
+
+      testWidgets('opening cached topic offline marks onscreen messages as read and syncs on reconnect', (tester) async {
+        MessageListPage.debugEnableMarkReadOnScroll = true;
+        addTearDown(() => MessageListPage.debugEnableMarkReadOnScroll = false);
+        TypingNotifier.debugEnable = false;
+        addTearDown(TypingNotifier.debugReset);
+        BackoffMachine.debugDuration = const Duration(seconds: 5);
+        addTearDown(() => BackoffMachine.debugDuration = null);
+        addTearDown(testBinding.reset);
+
+        final channel = eg.stream(streamId: 77, name: 'GoCassini');
+        final m1 = eg.streamMessage(
+          id: 701,
+          stream: channel,
+          topic: 'Cassini Live',
+          content: '<p>first offline unread</p>',
+          flags: [],
+        );
+        final m2 = eg.streamMessage(
+          id: 702,
+          stream: channel,
+          topic: 'Cassini Live',
+          content: '<p>second offline unread</p>',
+          flags: [],
+        );
+        final narrow = TopicNarrow.ofMessage(m1);
+
+        await testBinding.globalStore.add(eg.selfAccount, eg.initialSnapshot(
+          streams: [channel],
+          subscriptions: [eg.subscription(channel)],
+          unreadMsgs: eg.unreadMsgs(channels: [
+            UnreadChannelSnapshot(
+              streamId: channel.streamId,
+              topic: m1.topic,
+              unreadMessageIds: [m1.id, m2.id],
+            ),
+          ]),
+        ));
+        store = await testBinding.globalStore.perAccount(eg.selfAccount.id);
+        connection = store.connection as FakeApiConnection;
+        store.debugSetCoverageEnabled(true);
+
+        final ticket = store.openFetchTicket(channelId: channel.streamId);
+        store.reconcileMessages(
+          [m1, m2],
+          ticket: ticket,
+          coverageRequest: FetchCoverageRequest(
+            narrow: narrow,
+            numBefore: 50,
+            numAfter: 50,
+            includeAnchor: true,
+            foundOldest: true,
+            foundNewest: true,
+            historyLimited: false,
+            resolvedAnchor: m2.id,
+          ),
+        );
+        store.closeFetchTicket(ticket);
+
+        testBinding.connectivityResult = const [ConnectivityResult.none];
+        store.connectivityMonitor;
+        await tester.pump();
+
+        connection.prepare(httpException: const SocketException('offline'));
+        await tester.pumpWidget(TestZulipApp(
+          accountId: eg.selfAccount.id,
+          child: MessageListPage(initNarrow: narrow),
+        ));
+        await tester.pump();
+        await tester.pump(Duration.zero);
+        await tester.pump();
+        await tester.pump();
+
+        check(find.text('first offline unread')).findsOne();
+        check(find.text('second offline unread')).findsOne();
+        // Both onscreen messages were marked read locally on initial layout without scrolling!
+        check(store.unreads.countInNarrow(narrow)).equals(0);
+        check(store.messages[m1.id]!.flags).contains(MessageFlag.read);
+        check(store.messages[m2.id]!.flags).contains(MessageFlag.read);
+
+        // Unmount the page to cancel any fetchInitial retry timer, then reconnect
+        // and verify queued read flags flush to the server!
+        await tester.pumpWidget(const SizedBox.shrink());
+        connection.clearPreparedResponses();
+        connection.takeRequests();
+        connection.prepare(json: UpdateMessageFlagsResult(messages: [m1.id, m2.id]).toJson());
+        testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+        await tester.pump(Duration.zero);
+
+        final flagReqs = connection.takeRequests()
+          .where((r) => r.url.path == '/api/v1/messages/flags')
+          .toList();
+        check(flagReqs).single.isA<http.Request>()
+          ..method.equals('POST')
+          ..bodyFields.deepEquals({
+            'messages': jsonEncode([m1.id, m2.id]),
+            'op': 'add',
+            'flag': 'read',
+          });
+        await tester.pump(const Duration(seconds: 10));
+      });
+
+      testWidgets('covered route underneath pushed page does not mark unseen incoming messages as read', (tester) async {
+        MessageListPage.debugEnableMarkReadOnScroll = true;
+        addTearDown(() => MessageListPage.debugEnableMarkReadOnScroll = false);
+        TypingNotifier.debugEnable = false;
+        addTearDown(TypingNotifier.debugReset);
+        addTearDown(testBinding.reset);
+
+        final channel = eg.stream(streamId: 78, name: 'GoCassini');
+        final m1 = eg.streamMessage(
+          id: 710,
+          stream: channel,
+          topic: 'Covered Topic',
+          content: '<p>initial read message</p>',
+          flags: [MessageFlag.read],
+        );
+        final narrow = TopicNarrow.ofMessage(m1);
+
+        await testBinding.globalStore.add(eg.selfAccount, eg.initialSnapshot(
+          streams: [channel],
+          subscriptions: [eg.subscription(channel)],
+        ));
+        store = await testBinding.globalStore.perAccount(eg.selfAccount.id);
+        connection = store.connection as FakeApiConnection;
+
+        connection.prepare(json: eg.newestGetMessagesResult(
+          foundOldest: true,
+          messages: [m1],
+        ).toJson());
+        await tester.pumpWidget(TestZulipApp(
+          accountId: eg.selfAccount.id,
+          child: MessageListPage(initNarrow: narrow),
+        ));
+        await tester.pump();
+        await tester.pump(Duration.zero);
+        await tester.pump();
+        check(find.text('initial read message')).findsOne();
+        connection.takeRequests();
+
+        // Push another route on top of the MessageListPage so it is no longer isCurrent!
+        final navContext = tester.element(find.byType(MessageListPage));
+        unawaited(Navigator.of(navContext).push<void>(MaterialPageRoute(
+          builder: (_) => const Scaffold(body: Text('Foreground route')),
+        )));
+        await tester.pumpAndSettle();
+        check(find.text('Foreground route')).findsOne();
+
+        // Deliver a new unread message in that covered topic while the user is on the foreground route.
+        final m2Unread = eg.streamMessage(
+          id: 711,
+          stream: channel,
+          topic: 'Covered Topic',
+          content: '<p>unseen background arrival</p>',
+          flags: [],
+        );
+        await store.handleEvent(eg.messageEvent(m2Unread));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+
+        // The covered MessageListPage MUST NOT have marked m2Unread as read!
+        check(store.unreads.isUnread(m2Unread.id)).equals(true);
+        check(store.messages[m2Unread.id]!.flags).not((it) => it.contains(MessageFlag.read));
+        check(connection.takeRequests().where((r) => r.url.path == '/api/v1/messages/flags')).isEmpty();
       });
     });
   });

@@ -10,6 +10,7 @@ import 'package:sqlite3/common.dart';
 
 import 'message_coverage.dart';
 import 'message_search_text.dart';
+import 'stored_message_codec.dart' show StoredMessageFlags;
 
 part 'message_database.g.dart';
 
@@ -318,6 +319,7 @@ class MessageDatabase extends _$MessageDatabase {
     beforeOpen: (details) async {
       await customStatement('PRAGMA foreign_keys = ON');
       await _createStoredChannelTopicsTable();
+      await _createPendingMarkReadTables();
     },
   );
 
@@ -331,6 +333,145 @@ class MessageDatabase extends _$MessageDatabase {
       'max_id INTEGER NOT NULL, '
       'PRIMARY KEY (account_id, channel_id, topic_key)'
       ')',
+    );
+  }
+
+  Future<void> _createPendingMarkReadTables() async {
+    await customStatement(
+      'CREATE TABLE IF NOT EXISTS pending_mark_read_ids ('
+      'account_id INTEGER NOT NULL, '
+      'realm_url TEXT NOT NULL DEFAULT \'\', '
+      'user_id INTEGER NOT NULL DEFAULT 0, '
+      'message_id INTEGER NOT NULL, '
+      'queued_queue_id TEXT, '
+      'queued_after_event_id INTEGER, '
+      'sent_queue_id TEXT, '
+      'sent_after_event_id INTEGER, '
+      'PRIMARY KEY (account_id, message_id)'
+      ') WITHOUT ROWID',
+    );
+    final idCols = await customSelect('PRAGMA table_info(pending_mark_read_ids)').get();
+    final idColNames = {for (final r in idCols) r.read<String>('name')};
+    if (!idColNames.contains('realm_url')) {
+      await customStatement(
+        "ALTER TABLE pending_mark_read_ids ADD COLUMN realm_url TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!idColNames.contains('user_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_ids ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!idColNames.contains('queued_queue_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_ids ADD COLUMN queued_queue_id TEXT',
+      );
+    }
+    if (!idColNames.contains('queued_after_event_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_ids ADD COLUMN queued_after_event_id INTEGER',
+      );
+    }
+    if (!idColNames.contains('sent_queue_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_ids ADD COLUMN sent_queue_id TEXT',
+      );
+    }
+    if (!idColNames.contains('sent_after_event_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_ids ADD COLUMN sent_after_event_id INTEGER',
+      );
+    }
+    await customStatement(
+      'CREATE TABLE IF NOT EXISTS pending_mark_read_narrows ('
+      'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+      'account_id INTEGER NOT NULL, '
+      'realm_url TEXT NOT NULL DEFAULT \'\', '
+      'user_id INTEGER NOT NULL DEFAULT 0, '
+      'kind TEXT NOT NULL, '
+      'channel_id INTEGER, '
+      'topic TEXT, '
+      'with_message_id INTEGER, '
+      'dm_recipient_ids_json TEXT, '
+      'keyword TEXT, '
+      'anchor_id INTEGER, '
+      'max_message_id INTEGER, '
+      'initial_anchor_id INTEGER, '
+      'initial_max_message_id INTEGER, '
+      'has_initial_bounds INTEGER NOT NULL DEFAULT 0, '
+      'locally_marked_ids_json TEXT, '
+      'excluded_ids_json TEXT, '
+      'queued_queue_id TEXT, '
+      'queued_after_event_id INTEGER, '
+      'sent_queue_id TEXT, '
+      'sent_after_event_id INTEGER'
+      ')',
+    );
+    final cols = await customSelect('PRAGMA table_info(pending_mark_read_narrows)').get();
+    final colNames = {for (final r in cols) r.read<String>('name')};
+    if (!colNames.contains('with_message_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN with_message_id INTEGER',
+      );
+    }
+    if (!colNames.contains('realm_url')) {
+      await customStatement(
+        "ALTER TABLE pending_mark_read_narrows ADD COLUMN realm_url TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!colNames.contains('user_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!colNames.contains('initial_anchor_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN initial_anchor_id INTEGER',
+      );
+    }
+    if (!colNames.contains('initial_max_message_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN initial_max_message_id INTEGER',
+      );
+    }
+    if (!colNames.contains('has_initial_bounds')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN has_initial_bounds INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!colNames.contains('locally_marked_ids_json')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN locally_marked_ids_json TEXT',
+      );
+    }
+    if (!colNames.contains('excluded_ids_json')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN excluded_ids_json TEXT',
+      );
+    }
+    if (!colNames.contains('queued_queue_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN queued_queue_id TEXT',
+      );
+    }
+    if (!colNames.contains('queued_after_event_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN queued_after_event_id INTEGER',
+      );
+    }
+    if (!colNames.contains('sent_queue_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN sent_queue_id TEXT',
+      );
+    }
+    if (!colNames.contains('sent_after_event_id')) {
+      await customStatement(
+        'ALTER TABLE pending_mark_read_narrows ADD COLUMN sent_after_event_id INTEGER',
+      );
+    }
+    await customStatement(
+      'CREATE INDEX IF NOT EXISTS idx_pending_mark_read_narrows_account_id '
+      'ON pending_mark_read_narrows (account_id, id)',
     );
   }
 
@@ -352,6 +493,7 @@ class MessageDatabase extends _$MessageDatabase {
       'END',
     );
     await _createStoredChannelTopicsTable();
+    await _createPendingMarkReadTables();
   }
 
   Future<void> _backfillFtsFromExistingRows() async {
@@ -420,6 +562,8 @@ class MessageDatabase extends _$MessageDatabase {
       await customStatement('DROP TRIGGER IF EXISTS trg_stored_message_bodies_delete_fts');
       await customStatement('DROP TABLE IF EXISTS stored_message_fts');
       await customStatement('DROP TABLE IF EXISTS stored_channel_topics');
+      await customStatement('DROP TABLE IF EXISTS pending_mark_read_ids');
+      await customStatement('DROP TABLE IF EXISTS pending_mark_read_narrows');
       for (final table in allTables.toList().reversed) {
         await m.deleteTable(table.actualTableName);
       }
@@ -455,13 +599,17 @@ class MessageDatabase extends _$MessageDatabase {
       ..where((a) => a.accountId.equals(accountId))).getSingleOrNull();
     if (existing == null) return null;
 
-    final valid = existing.realmUrl == realmUrl.toString()
-      && existing.userId == userId
+    final identityMatches = existing.realmUrl == realmUrl.toString()
+      && existing.userId == userId;
+    final valid = identityMatches
       && existing.formatVersion == currentFormatVersion
       && existing.appliedThroughEventId != null;
     if (valid) return existing;
 
     await wipeAccount(accountId);
+    if (!identityMatches) {
+      await clearPendingMarkReadInTxn(accountId);
+    }
     return null;
   }
 
@@ -1467,9 +1615,12 @@ class MessageDatabase extends _$MessageDatabase {
   }
 
   /// Delete all cached message data across all accounts (cascading to message
-  /// child tables), leaving server snapshot data intact.
+  /// child tables), leaving server snapshot data and pending outbound user
+  /// actions intact.
   Future<void> wipeAllMessageCache() async {
-    await delete(messageDbAccounts).go();
+    await transaction(() async {
+      await delete(messageDbAccounts).go();
+    });
     await runIncrementalVacuum();
   }
 
@@ -1485,6 +1636,7 @@ class MessageDatabase extends _$MessageDatabase {
     await transaction(() async {
       await wipeAccount(accountId);
       await clearServerDataInTxn(accountId);
+      await clearPendingMarkReadInTxn(accountId);
     });
     await runIncrementalVacuum();
   }
@@ -1717,13 +1869,967 @@ class MessageDatabase extends _$MessageDatabase {
       if (liveAccountIds.isEmpty) {
         await delete(messageDbAccounts).go();
         await delete(serverSnapshots).go();
+        await customUpdate('DELETE FROM pending_mark_read_ids');
+        await customUpdate('DELETE FROM pending_mark_read_narrows');
         return;
       }
       await (delete(messageDbAccounts)
         ..where((a) => a.accountId.isNotIn(liveAccountIds))).go();
       await (delete(serverSnapshots)
         ..where((s) => s.accountId.isNotIn(liveAccountIds))).go();
+      final liveJson = jsonEncode(liveAccountIds.toList());
+      await customUpdate(
+        'DELETE FROM pending_mark_read_ids '
+        'WHERE account_id NOT IN (SELECT value FROM json_each(?))',
+        variables: [Variable.withString(liveJson)],
+      );
+      await customUpdate(
+        'DELETE FROM pending_mark_read_narrows '
+        'WHERE account_id NOT IN (SELECT value FROM json_each(?))',
+        variables: [Variable.withString(liveJson)],
+      );
     });
+  }
+
+  /// Load all persisted pending mark-as-read message IDs and narrow tasks
+  /// for [accountId], strictly purging any rows whose stored ([realmUrl],
+  /// [userId]) does not match (including unbackfillable anonymous rows) when
+  /// [realmUrl] and [userId] are provided, and pruning HTTP-sent bridge rows
+  /// that belong to an older event queue than [persistedQueueId].
+  Future<LoadedPendingMarkRead> loadPendingMarkReadInTxn(
+    int accountId, {
+    Uri? realmUrl,
+    int? userId,
+    String? persistedQueueId,
+  }) async {
+    if (realmUrl != null && userId != null) {
+      final realmStr = realmUrl.toString();
+      await customUpdate(
+        'DELETE FROM pending_mark_read_ids '
+        'WHERE account_id = ? AND (realm_url != ? OR user_id != ?)',
+        variables: [
+          Variable.withInt(accountId),
+          Variable.withString(realmStr),
+          Variable.withInt(userId),
+        ],
+      );
+      await customUpdate(
+        'DELETE FROM pending_mark_read_narrows '
+        'WHERE account_id = ? AND (realm_url != ? OR user_id != ?)',
+        variables: [
+          Variable.withInt(accountId),
+          Variable.withString(realmStr),
+          Variable.withInt(userId),
+        ],
+      );
+    }
+    if (persistedQueueId != null) {
+      await customUpdate(
+        'DELETE FROM pending_mark_read_ids '
+        'WHERE account_id = ? AND sent_after_event_id IS NOT NULL AND sent_queue_id != ?',
+        variables: [
+          Variable.withInt(accountId),
+          Variable.withString(persistedQueueId),
+        ],
+      );
+      await customUpdate(
+        'DELETE FROM pending_mark_read_narrows '
+        'WHERE account_id = ? AND sent_after_event_id IS NOT NULL AND sent_queue_id != ?',
+        variables: [
+          Variable.withInt(accountId),
+          Variable.withString(persistedQueueId),
+        ],
+      );
+    }
+    final idRows = await customSelect(
+      'SELECT message_id, queued_queue_id, queued_after_event_id, sent_after_event_id '
+      'FROM pending_mark_read_ids '
+      'WHERE account_id = ? ORDER BY message_id ASC',
+      variables: [Variable.withInt(accountId)],
+    ).get();
+    final messageIds = <int>[];
+    final sentOverlayMessageIds = <int>[];
+    final idActionEventIds = <int, int>{};
+    for (final r in idRows) {
+      final id = r.read<int>('message_id');
+      final sentAfter = r.readNullable<int>('sent_after_event_id');
+      final queuedAfter = r.readNullable<int>('queued_after_event_id');
+      final queuedQueue = r.readNullable<String>('queued_queue_id');
+      if (persistedQueueId != null && queuedQueue == persistedQueueId && queuedAfter != null) {
+        idActionEventIds[id] = queuedAfter;
+      } else if (sentAfter != null) {
+        idActionEventIds[id] = sentAfter;
+      }
+      if (sentAfter != null) {
+        sentOverlayMessageIds.add(id);
+      } else {
+        messageIds.add(id);
+      }
+    }
+
+    final narrowRows = await customSelect(
+      'SELECT id, kind, channel_id, topic, with_message_id, dm_recipient_ids_json, '
+      'keyword, anchor_id, max_message_id, initial_anchor_id, initial_max_message_id, '
+      'has_initial_bounds, locally_marked_ids_json, excluded_ids_json, queued_queue_id, '
+      'queued_after_event_id, sent_after_event_id '
+      'FROM pending_mark_read_narrows '
+      'WHERE account_id = ? ORDER BY id ASC',
+      variables: [Variable.withInt(accountId)],
+    ).get();
+    final narrows = <PersistedPendingMarkReadNarrow>[];
+    for (final r in narrowRows) {
+      final dmJson = r.readNullable<String>('dm_recipient_ids_json');
+      final locallyMarkedJson = r.readNullable<String>('locally_marked_ids_json');
+      final excludedJson = r.readNullable<String>('excluded_ids_json');
+      final anchorId = r.readNullable<int>('anchor_id');
+      final maxMessageId = r.readNullable<int>('max_message_id');
+      final hasInitialBounds = r.read<int>('has_initial_bounds') != 0;
+      final sentAfter = r.readNullable<int>('sent_after_event_id');
+      final queuedAfter = r.readNullable<int>('queued_after_event_id');
+      final queuedQueue = r.readNullable<String>('queued_queue_id');
+      final int? actionEventId =
+        (persistedQueueId != null && queuedQueue == persistedQueueId && queuedAfter != null)
+          ? queuedAfter
+          : sentAfter;
+      narrows.add((
+        id: r.read<int>('id'),
+        kind: r.read<String>('kind'),
+        channelId: r.readNullable<int>('channel_id'),
+        topic: r.readNullable<String>('topic'),
+        withMessageId: r.readNullable<int>('with_message_id'),
+        dmRecipientIds: dmJson == null
+          ? null
+          : (jsonDecode(dmJson) as List<dynamic>).cast<int>(),
+        keyword: r.readNullable<String>('keyword'),
+        anchorId: anchorId,
+        maxMessageId: maxMessageId,
+        initialAnchorId: hasInitialBounds
+          ? r.readNullable<int>('initial_anchor_id')
+          : (r.readNullable<int>('initial_anchor_id') ?? anchorId),
+        initialMaxMessageId: hasInitialBounds
+          ? r.readNullable<int>('initial_max_message_id')
+          : (r.readNullable<int>('initial_max_message_id') ?? maxMessageId),
+        locallyMarkedIds: locallyMarkedJson == null
+          ? const <int>[]
+          : (jsonDecode(locallyMarkedJson) as List<dynamic>).cast<int>(),
+        excludedIds: excludedJson == null
+          ? const <int>[]
+          : (jsonDecode(excludedJson) as List<dynamic>).cast<int>(),
+        actionAfterEventId: actionEventId,
+        isSentOverlayOnly: sentAfter != null,
+      ));
+    }
+    return (
+      messageIds: messageIds,
+      sentOverlayMessageIds: sentOverlayMessageIds,
+      idActionEventIds: idActionEventIds,
+      narrows: narrows,
+    );
+  }
+
+  /// Insert pending mark-as-read message IDs for [accountId].
+  Future<void> insertPendingMarkReadIdsInTxn(
+    int accountId,
+    Iterable<int> messageIds, {
+    Uri? realmUrl,
+    int? userId,
+    String? queuedQueueId,
+    int? queuedAfterEventId,
+  }) async {
+    final list = messageIds.toList();
+    if (list.isEmpty) return;
+    await customInsert(
+      'INSERT OR REPLACE INTO pending_mark_read_ids '
+      '(account_id, realm_url, user_id, message_id, queued_queue_id, '
+      'queued_after_event_id, sent_queue_id, sent_after_event_id) '
+      'SELECT ?, ?, ?, CAST(value AS INTEGER), ?, ?, NULL, NULL FROM json_each(?)',
+      variables: [
+        Variable.withInt(accountId),
+        Variable.withString(realmUrl?.toString() ?? ''),
+        Variable.withInt(userId ?? 0),
+        queuedQueueId != null ? Variable.withString(queuedQueueId) : const Variable(null),
+        queuedAfterEventId != null ? Variable.withInt(queuedAfterEventId) : const Variable(null),
+        Variable.withString(jsonEncode(list)),
+      ],
+    );
+  }
+
+  /// Mark pending mark-as-read message IDs as sent over HTTP on [queueId] when
+  /// the store was at [sentAfterEventId], keeping them as a local-only read
+  /// overlay until an event batch `> sentAfterEventId` (or a fresh snapshot) is
+  /// durably persisted.
+  Future<void> markPendingMarkReadIdsSentInTxn(
+    int accountId,
+    Iterable<int> messageIds, {
+    required String queueId,
+    required int sentAfterEventId,
+  }) async {
+    final list = messageIds.toList();
+    if (list.isEmpty) return;
+    await customUpdate(
+      'UPDATE pending_mark_read_ids '
+      'SET sent_queue_id = ?, sent_after_event_id = ? '
+      'WHERE account_id = ? AND message_id IN (SELECT value FROM json_each(?))',
+      variables: [
+        Variable.withString(queueId),
+        Variable.withInt(sentAfterEventId),
+        Variable.withInt(accountId),
+        Variable.withString(jsonEncode(list)),
+      ],
+    );
+  }
+
+  /// Mark a pending narrow mark-as-read row as sent over HTTP on [queueId] when
+  /// the store was at [sentAfterEventId].
+  Future<void> markPendingMarkReadNarrowSentInTxn(
+    int accountId,
+    int rowId, {
+    required String queueId,
+    required int sentAfterEventId,
+  }) async {
+    await customUpdate(
+      'UPDATE pending_mark_read_narrows '
+      'SET sent_queue_id = ?, sent_after_event_id = ? '
+      'WHERE account_id = ? AND id = ?',
+      variables: [
+        Variable.withString(queueId),
+        Variable.withInt(sentAfterEventId),
+        Variable.withInt(accountId),
+        Variable.withInt(rowId),
+      ],
+    );
+  }
+
+  /// Prune HTTP-sent bridge rows that belong to an older event queue than
+  /// [queueId] when a fresh [ServerSnapshot] is stored, or remove explicit-ID
+  /// bridge rows and exclude narrow IDs invalidated by a stored
+  /// `update_message_flags` (`remove` `read`) event.
+  ///
+  /// Same-queue bridge rows are retained throughout the lifetime of [queueId]
+  /// (and restored *after* replaying stored event batches on persisted startup,
+  /// filtered against replayed `remove read` event cursors and persisted
+  /// `excluded_ids_json`) so unrelated read events or subsequent event-log
+  /// truncations can never discard the local read state of an earlier
+  /// mark-as-read action or resurrect an explicitly marked-unread message.
+  Future<void> pruneSentPendingMarkReadFromStoredEventsInTxn(
+    int accountId, {
+    required String queueId,
+    required int committedEventId,
+    Uint8List? persistedEventData,
+    bool snapshotStored = false,
+  }) async {
+    await customUpdate(
+      'DELETE FROM pending_mark_read_ids '
+      'WHERE account_id = ? AND sent_after_event_id IS NOT NULL AND sent_queue_id != ?',
+      variables: [
+        Variable.withInt(accountId),
+        Variable.withString(queueId),
+      ],
+    );
+    await customUpdate(
+      'DELETE FROM pending_mark_read_narrows '
+      'WHERE account_id = ? AND sent_after_event_id IS NOT NULL AND sent_queue_id != ?',
+      variables: [
+        Variable.withInt(accountId),
+        Variable.withString(queueId),
+      ],
+    );
+    if (snapshotStored) {
+      return;
+    }
+
+    if (persistedEventData == null || persistedEventData.isEmpty) return;
+    final List<dynamic> rawEvents;
+    try {
+      final decoded = jsonDecode(utf8.decode(persistedEventData));
+      if (decoded is! List<dynamic>) return;
+      rawEvents = decoded;
+    } catch (_) {
+      return;
+    }
+
+    final removedReadMaxEvById = <int, int>{};
+    final addedReadIds = <int>{};
+    final addedStarredMaxEvById = <int, int>{};
+    final addedMentionMaxEvById = <int, int>{};
+    var addedAllRead = false;
+    final movedIntoStreamTopic = <({int origStreamId, int streamId, String topicKey, int eventId, List<int> messageIds})>[];
+    for (final raw in rawEvents) {
+      if (raw is! Map) continue;
+      final type = raw['type'];
+      final evId = raw['id'];
+      if (type == 'update_message_flags') {
+        final flag = raw['flag'];
+        final op = raw['op'];
+        if (flag == 'read') {
+          if (op == 'remove') {
+            final msgs = raw['messages'];
+            if (msgs is List) {
+              for (final m in msgs) {
+                if (m is int) {
+                  final cur = removedReadMaxEvById[m];
+                  final effEv = evId is int ? evId : committedEventId;
+                  if (cur == null || effEv > cur) {
+                    removedReadMaxEvById[m] = effEv;
+                  }
+                }
+              }
+            }
+          } else if (op == 'add') {
+            if (raw['all'] == true) {
+              addedAllRead = true;
+            } else {
+              final msgs = raw['messages'];
+              if (msgs is List) {
+                for (final m in msgs) {
+                  if (m is int) addedReadIds.add(m);
+                }
+              }
+            }
+          }
+        } else if (flag == 'starred' && op == 'add') {
+          final msgs = raw['messages'];
+          if (msgs is List) {
+            for (final m in msgs) {
+              if (m is int) {
+                final cur = addedStarredMaxEvById[m];
+                final effEv = evId is int ? evId : committedEventId;
+                if (cur == null || effEv > cur) {
+                  addedStarredMaxEvById[m] = effEv;
+                }
+              }
+            }
+          }
+        } else if ((flag == 'mentioned'
+              || flag == 'topic_wildcard_mentioned'
+              || flag == 'stream_wildcard_mentioned')
+            && op == 'add') {
+          final msgs = raw['messages'];
+          if (msgs is List) {
+            for (final m in msgs) {
+              if (m is int) {
+                final cur = addedMentionMaxEvById[m];
+                final effEv = evId is int ? evId : committedEventId;
+                if (cur == null || effEv > cur) {
+                  addedMentionMaxEvById[m] = effEv;
+                }
+              }
+            }
+          }
+        }
+      } else if (type == 'update_message') {
+        final messageId = raw['message_id'];
+        final flagsRaw = raw['flags'];
+        if (messageId is int && flagsRaw is List && !flagsRaw.contains('read')) {
+          final hasMention = flagsRaw.any((f) =>
+            f == 'mentioned'
+            || f == 'topic_wildcard_mentioned'
+            || f == 'stream_wildcard_mentioned');
+          if (hasMention) {
+            final cur = addedMentionMaxEvById[messageId];
+            final effEv = evId is int ? evId : committedEventId;
+            if (cur == null || effEv > cur) {
+              addedMentionMaxEvById[messageId] = effEv;
+            }
+          }
+        }
+        final msgIdsRaw = raw['message_ids'];
+        final origStreamId = raw['orig_stream_id'] ?? raw['stream_id'];
+        final newStreamId = raw['new_stream_id'] ?? origStreamId;
+        final origSubject = raw['orig_subject'];
+        final newSubject = raw['subject'] ?? origSubject;
+        final bool isMove = (raw['new_stream_id'] != null && raw['new_stream_id'] != origStreamId)
+          || (origSubject is String && newSubject is String && serverTopicFold(origSubject) != serverTopicFold(newSubject));
+        if (isMove
+            && evId is int
+            && origStreamId is int
+            && newStreamId is int
+            && newSubject is String
+            && msgIdsRaw is List) {
+          final ids = [for (final m in msgIdsRaw) if (m is int) m];
+          if (ids.isNotEmpty) {
+            movedIntoStreamTopic.add((
+              origStreamId: origStreamId,
+              streamId: newStreamId,
+              topicKey: serverTopicFold(newSubject),
+              eventId: evId,
+              messageIds: ids,
+            ));
+          }
+        }
+      }
+    }
+
+    if (addedAllRead) {
+      await customUpdate(
+        'UPDATE pending_mark_read_narrows SET locally_marked_ids_json = NULL '
+        'WHERE account_id = ?',
+        variables: [Variable.withInt(accountId)],
+      );
+    } else if (addedReadIds.isNotEmpty || removedReadMaxEvById.isNotEmpty) {
+      await removeLocallyMarkedIdsFromPendingNarrowsInTxn(
+        accountId,
+        {...addedReadIds, ...removedReadMaxEvById.keys},
+      );
+    }
+
+    if (removedReadMaxEvById.isNotEmpty) {
+      await customUpdate(
+        'DELETE FROM pending_mark_read_ids '
+        'WHERE account_id = ? AND sent_after_event_id IS NOT NULL '
+        'AND message_id IN (SELECT value FROM json_each(?))',
+        variables: [
+          Variable.withInt(accountId),
+          Variable.withString(jsonEncode(removedReadMaxEvById.keys.toList())),
+        ],
+      );
+      final idsByEv = <int, List<int>>{};
+      for (final entry in removedReadMaxEvById.entries) {
+        (idsByEv[entry.value] ??= []).add(entry.key);
+      }
+      for (final entry in idsByEv.entries) {
+        await appendExcludedIdsToPendingNarrowsInTxn(
+          accountId,
+          entry.value,
+          queueId: queueId,
+          maxEventId: entry.key,
+        );
+      }
+    }
+
+    for (final move in movedIntoStreamTopic) {
+      await appendMovedInExcludedIdsToMatchingSentNarrowsInTxn(
+        accountId,
+        queueId: queueId,
+        moveEventId: move.eventId,
+        origStreamId: move.origStreamId,
+        newStreamId: move.streamId,
+        newTopicKey: move.topicKey,
+        movedMessageIds: move.messageIds,
+      );
+    }
+
+    if (addedStarredMaxEvById.isNotEmpty) {
+      final starredByEv = <int, List<int>>{};
+      for (final entry in addedStarredMaxEvById.entries) {
+        (starredByEv[entry.value] ??= []).add(entry.key);
+      }
+      for (final entry in starredByEv.entries) {
+        await appendKindInExcludedIdsToSentNarrowsInTxn(
+          accountId,
+          kind: 'starred',
+          queueId: queueId,
+          changeEventId: entry.key,
+          changedMessageIds: entry.value,
+        );
+      }
+    }
+
+    if (addedMentionMaxEvById.isNotEmpty) {
+      final mentionsByEv = <int, List<int>>{};
+      for (final entry in addedMentionMaxEvById.entries) {
+        (mentionsByEv[entry.value] ??= []).add(entry.key);
+      }
+      for (final entry in mentionsByEv.entries) {
+        await appendKindInExcludedIdsToSentNarrowsInTxn(
+          accountId,
+          kind: 'mentions',
+          queueId: queueId,
+          changeEventId: entry.key,
+          changedMessageIds: entry.value,
+        );
+      }
+    }
+  }
+
+  /// Append [movedMessageIds] to `excluded_ids_json` on any sent-overlay topic
+  /// or channel narrow rows for [accountId] on [queueId] whose
+  /// `sent_after_event_id < moveEventId` and whose target was newly entered
+  /// ([newStreamId] != [origStreamId] for channel narrows, or matching
+  /// ([newStreamId], [newTopicKey]) for topic narrows), so messages moved
+  /// *into* a narrow after it was already sent are never hidden locally on
+  /// restart or truncation.
+  Future<void> appendMovedInExcludedIdsToMatchingSentNarrowsInTxn(
+    int accountId, {
+    required String queueId,
+    required int moveEventId,
+    required int origStreamId,
+    required int newStreamId,
+    required String newTopicKey,
+    required Iterable<int> movedMessageIds,
+  }) async {
+    final toAdd = movedMessageIds.toSet();
+    if (toAdd.isEmpty) return;
+    final rows = await customSelect(
+      'SELECT id, kind, channel_id, topic, excluded_ids_json, '
+      'sent_queue_id, sent_after_event_id '
+      'FROM pending_mark_read_narrows '
+      'WHERE account_id = ? AND sent_after_event_id IS NOT NULL',
+      variables: [Variable.withInt(accountId)],
+    ).get();
+    for (final r in rows) {
+      final sQueue = r.readNullable<String>('sent_queue_id');
+      final sAfter = r.readNullable<int>('sent_after_event_id');
+      if (sQueue == queueId && sAfter != null && sAfter >= moveEventId) {
+        continue;
+      }
+      final kind = r.read<String>('kind');
+      final chId = r.readNullable<int>('channel_id');
+      final topic = r.readNullable<String>('topic');
+      final matchesDestination = switch (kind) {
+        'channel' => chId == newStreamId && origStreamId != newStreamId,
+        'topic' => chId == newStreamId && topic != null && serverTopicFold(topic) == newTopicKey,
+        _ => false,
+      };
+      if (!matchesDestination) continue;
+      final rowId = r.read<int>('id');
+      final existingJson = r.readNullable<String>('excluded_ids_json');
+      final merged = <int>{
+        if (existingJson != null)
+          ...(jsonDecode(existingJson) as List<dynamic>).cast<int>(),
+        ...toAdd,
+      };
+      final sorted = merged.toList()..sort();
+      await customUpdate(
+        'UPDATE pending_mark_read_narrows SET excluded_ids_json = ? '
+        'WHERE account_id = ? AND id = ?',
+        variables: [
+          Variable.withString(jsonEncode(sorted)),
+          Variable.withInt(accountId),
+          Variable.withInt(rowId),
+        ],
+      );
+    }
+  }
+
+  /// Append [changedMessageIds] to `excluded_ids_json` on any sent-overlay
+  /// narrow rows of [kind] for [accountId] on [queueId] whose
+  /// `sent_after_event_id < changeEventId`.
+  Future<void> appendKindInExcludedIdsToSentNarrowsInTxn(
+    int accountId, {
+    required String kind,
+    required String queueId,
+    required int changeEventId,
+    required Iterable<int> changedMessageIds,
+  }) async {
+    final toAdd = changedMessageIds.toSet();
+    if (toAdd.isEmpty) return;
+    final rows = await customSelect(
+      'SELECT id, excluded_ids_json, sent_queue_id, sent_after_event_id '
+      'FROM pending_mark_read_narrows '
+      'WHERE account_id = ? AND kind = ? AND sent_after_event_id IS NOT NULL',
+      variables: [
+        Variable.withInt(accountId),
+        Variable.withString(kind),
+      ],
+    ).get();
+    for (final r in rows) {
+      final sQueue = r.readNullable<String>('sent_queue_id');
+      final sAfter = r.readNullable<int>('sent_after_event_id');
+      if (sQueue == queueId && sAfter != null && sAfter >= changeEventId) {
+        continue;
+      }
+      final rowId = r.read<int>('id');
+      final existingJson = r.readNullable<String>('excluded_ids_json');
+      final merged = <int>{
+        if (existingJson != null)
+          ...(jsonDecode(existingJson) as List<dynamic>).cast<int>(),
+        ...toAdd,
+      };
+      final sorted = merged.toList()..sort();
+      await customUpdate(
+        'UPDATE pending_mark_read_narrows SET excluded_ids_json = ? '
+        'WHERE account_id = ? AND id = ?',
+        variables: [
+          Variable.withString(jsonEncode(sorted)),
+          Variable.withInt(accountId),
+          Variable.withInt(rowId),
+        ],
+      );
+    }
+  }
+
+  /// Clear `locally_marked_ids_json` across all narrow rows for [accountId].
+  Future<void> clearAllLocallyMarkedIdsFromPendingNarrowsInTxn(int accountId) async {
+    await customUpdate(
+      'UPDATE pending_mark_read_narrows SET locally_marked_ids_json = NULL '
+      'WHERE account_id = ?',
+      variables: [Variable.withInt(accountId)],
+    );
+  }
+
+  /// Remove [confirmedOrRemovedIds] from `locally_marked_ids_json` on narrow
+  /// rows for [accountId] once their read status is confirmed or superseded.
+  Future<void> removeLocallyMarkedIdsFromPendingNarrowsInTxn(
+    int accountId,
+    Iterable<int> confirmedOrRemovedIds, {
+    int? rowId,
+  }) async {
+    final toRemove = confirmedOrRemovedIds.toSet();
+    if (toRemove.isEmpty) return;
+    final rows = await customSelect(
+      rowId != null
+        ? 'SELECT id, locally_marked_ids_json FROM pending_mark_read_narrows '
+          'WHERE account_id = ? AND id = ? AND locally_marked_ids_json IS NOT NULL'
+        : 'SELECT id, locally_marked_ids_json FROM pending_mark_read_narrows '
+          'WHERE account_id = ? AND locally_marked_ids_json IS NOT NULL',
+      variables: [
+        Variable.withInt(accountId),
+        if (rowId != null) Variable.withInt(rowId),
+      ],
+    ).get();
+    for (final r in rows) {
+      final rId = r.read<int>('id');
+      final existingJson = r.readNullable<String>('locally_marked_ids_json');
+      if (existingJson == null) continue;
+      final current = (jsonDecode(existingJson) as List<dynamic>).cast<int>().toSet();
+      final prevLen = current.length;
+      current.removeAll(toRemove);
+      if (current.length == prevLen) continue;
+      final sorted = current.toList()..sort();
+      await customUpdate(
+        'UPDATE pending_mark_read_narrows SET locally_marked_ids_json = ? '
+        'WHERE account_id = ? AND id = ?',
+        variables: [
+          sorted.isEmpty ? const Variable(null) : Variable.withString(jsonEncode(sorted)),
+          Variable.withInt(accountId),
+          Variable.withInt(rId),
+        ],
+      );
+    }
+  }
+
+  /// Record [excludedMessageIds] on pending/sent narrow rows for [accountId]
+  /// (scoped to [rowId] when provided, or filtered to rows whose
+  /// `queued_after_event_id` or `sent_after_event_id` does not postdate
+  /// [maxEventId], when provided) so explicit `remove read` events are never
+  /// overwritten by an older narrow replay or sent-overlay bridge.
+  Future<void> appendExcludedIdsToPendingNarrowsInTxn(
+    int accountId,
+    Iterable<int> excludedMessageIds, {
+    int? rowId,
+    String? queueId,
+    int? maxEventId,
+  }) async {
+    final toAdd = excludedMessageIds.toSet();
+    if (toAdd.isEmpty) return;
+    final rows = await customSelect(
+      rowId != null
+        ? 'SELECT id, excluded_ids_json, queued_queue_id, queued_after_event_id, '
+          'sent_queue_id, sent_after_event_id '
+          'FROM pending_mark_read_narrows WHERE account_id = ? AND id = ?'
+        : 'SELECT id, excluded_ids_json, queued_queue_id, queued_after_event_id, '
+          'sent_queue_id, sent_after_event_id '
+          'FROM pending_mark_read_narrows WHERE account_id = ?',
+      variables: [
+        Variable.withInt(accountId),
+        if (rowId != null) Variable.withInt(rowId),
+      ],
+    ).get();
+    for (final r in rows) {
+      if (queueId != null && maxEventId != null) {
+        final qQueue = r.readNullable<String>('queued_queue_id');
+        final qAfter = r.readNullable<int>('queued_after_event_id');
+        final sQueue = r.readNullable<String>('sent_queue_id');
+        final sAfter = r.readNullable<int>('sent_after_event_id');
+        final rowAfter = (qQueue == queueId && qAfter != null)
+          ? qAfter
+          : ((sQueue == queueId && sAfter != null) ? sAfter : null);
+        if (rowAfter != null && rowAfter >= maxEventId) {
+          continue;
+        }
+      }
+      final rowId = r.read<int>('id');
+      final existingJson = r.readNullable<String>('excluded_ids_json');
+      final merged = <int>{
+        if (existingJson != null)
+          ...(jsonDecode(existingJson) as List<dynamic>).cast<int>(),
+        ...toAdd,
+      };
+      final sorted = merged.toList()..sort();
+      await customUpdate(
+        'UPDATE pending_mark_read_narrows SET excluded_ids_json = ? '
+        'WHERE account_id = ? AND id = ?',
+        variables: [
+          Variable.withString(jsonEncode(sorted)),
+          Variable.withInt(accountId),
+          Variable.withInt(rowId),
+        ],
+      );
+    }
+  }
+
+  /// Delete synced pending mark-as-read message IDs for [accountId].
+  Future<void> deletePendingMarkReadIdsInTxn(
+    int accountId,
+    Iterable<int> messageIds,
+  ) async {
+    final list = messageIds.toList();
+    if (list.isEmpty) return;
+    await customUpdate(
+      'DELETE FROM pending_mark_read_ids '
+      'WHERE account_id = ? AND message_id IN (SELECT value FROM json_each(?))',
+      variables: [
+        Variable.withInt(accountId),
+        Variable.withString(jsonEncode(list)),
+      ],
+    );
+  }
+
+  /// Insert a pending narrow mark-as-read operation for [accountId], returning
+  /// its row ID.
+  Future<int> insertPendingMarkReadNarrowInTxn(
+    int accountId, {
+    Uri? realmUrl,
+    int? userId,
+    required String kind,
+    int? channelId,
+    String? topic,
+    int? withMessageId,
+    List<int>? dmRecipientIds,
+    String? keyword,
+    int? anchorId,
+    int? maxMessageId,
+    int? initialAnchorId,
+    int? initialMaxMessageId,
+    bool hasExplicitInitialBounds = false,
+    List<int>? locallyMarkedIds,
+    List<int>? excludedIds,
+    String? queuedQueueId,
+    int? queuedAfterEventId,
+  }) {
+    final effInitialAnchor = hasExplicitInitialBounds
+      ? initialAnchorId
+      : (initialAnchorId ?? anchorId);
+    final effInitialMax = hasExplicitInitialBounds
+      ? initialMaxMessageId
+      : (initialMaxMessageId ?? maxMessageId);
+    return customInsert(
+      'INSERT INTO pending_mark_read_narrows '
+      '(account_id, realm_url, user_id, kind, channel_id, topic, with_message_id, '
+      'dm_recipient_ids_json, keyword, anchor_id, max_message_id, '
+      'initial_anchor_id, initial_max_message_id, has_initial_bounds, '
+      'locally_marked_ids_json, excluded_ids_json, queued_queue_id, queued_after_event_id) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)',
+      variables: [
+        Variable.withInt(accountId),
+        Variable.withString(realmUrl?.toString() ?? ''),
+        Variable.withInt(userId ?? 0),
+        Variable.withString(kind),
+        channelId != null ? Variable.withInt(channelId) : const Variable(null),
+        topic != null ? Variable.withString(topic) : const Variable(null),
+        withMessageId != null ? Variable.withInt(withMessageId) : const Variable(null),
+        dmRecipientIds != null
+          ? Variable.withString(jsonEncode(dmRecipientIds))
+          : const Variable(null),
+        keyword != null ? Variable.withString(keyword) : const Variable(null),
+        anchorId != null ? Variable.withInt(anchorId) : const Variable(null),
+        maxMessageId != null ? Variable.withInt(maxMessageId) : const Variable(null),
+        effInitialAnchor != null ? Variable.withInt(effInitialAnchor) : const Variable(null),
+        effInitialMax != null ? Variable.withInt(effInitialMax) : const Variable(null),
+        (locallyMarkedIds != null && locallyMarkedIds.isNotEmpty)
+          ? Variable.withString(jsonEncode(locallyMarkedIds))
+          : const Variable(null),
+        (excludedIds != null && excludedIds.isNotEmpty)
+          ? Variable.withString(jsonEncode(excludedIds))
+          : const Variable(null),
+        queuedQueueId != null ? Variable.withString(queuedQueueId) : const Variable(null),
+        queuedAfterEventId != null ? Variable.withInt(queuedAfterEventId) : const Variable(null),
+      ],
+    );
+  }
+
+  /// Update `locally_marked_ids_json` on a narrow row for [accountId].
+  Future<void> updatePendingMarkReadNarrowLocallyMarkedIdsInTxn(
+    int accountId, {
+    required int rowId,
+    required Iterable<int> locallyMarkedIds,
+  }) async {
+    final sorted = locallyMarkedIds.toSet().toList()..sort();
+    await customUpdate(
+      'UPDATE pending_mark_read_narrows SET locally_marked_ids_json = ? '
+      'WHERE account_id = ? AND id = ?',
+      variables: [
+        sorted.isEmpty ? const Variable(null) : Variable.withString(jsonEncode(sorted)),
+        Variable.withInt(accountId),
+        Variable.withInt(rowId),
+      ],
+    );
+  }
+
+  /// Update [anchorId] and/or [maxMessageId] on a partially completed pending
+  /// narrow mark-as-read row.
+  Future<void> updatePendingMarkReadNarrowProgressInTxn(
+    int accountId, {
+    required int rowId,
+    required int? anchorId,
+    required int? maxMessageId,
+  }) async {
+    await customUpdate(
+      'UPDATE pending_mark_read_narrows SET anchor_id = ?, max_message_id = ? '
+      'WHERE account_id = ? AND id = ?',
+      variables: [
+        anchorId != null ? Variable.withInt(anchorId) : const Variable(null),
+        maxMessageId != null ? Variable.withInt(maxMessageId) : const Variable(null),
+        Variable.withInt(accountId),
+        Variable.withInt(rowId),
+      ],
+    );
+  }
+
+  /// Delete a completed pending narrow mark-as-read row.
+  Future<void> deletePendingMarkReadNarrowInTxn(int accountId, int rowId) async {
+    await customUpdate(
+      'DELETE FROM pending_mark_read_narrows WHERE account_id = ? AND id = ?',
+      variables: [Variable.withInt(accountId), Variable.withInt(rowId)],
+    );
+  }
+
+  /// Delete all pending mark-as-read rows for [accountId].
+  Future<void> clearPendingMarkReadInTxn(int accountId) async {
+    await customUpdate(
+      'DELETE FROM pending_mark_read_ids WHERE account_id = ?',
+      variables: [Variable.withInt(accountId)],
+    );
+    await customUpdate(
+      'DELETE FROM pending_mark_read_narrows WHERE account_id = ?',
+      variables: [Variable.withInt(accountId)],
+    );
+  }
+
+  /// Mark stored message rows matching a narrow scope as read in SQLite.
+  ///
+  /// When [returnMatchedIds] is true (e.g. for mutable narrows that queue
+  /// newly marked cached IDs into the explicit-ID queue), returns the message
+  /// IDs of rows whose `read` flag was newly added (or all matching rows when
+  /// [includeAlreadyRead] is true). When [returnMatchedIds] is false, performs
+  /// a single `UPDATE ... AND (flags & read) = 0` without materializing IDs.
+  Future<List<int>> markStoredNarrowAsReadInTxn(
+    int accountId, {
+    int? channelId,
+    String? topicKey,
+    String? dmKey,
+    int anyFlagsMask = 0,
+    int requiredFlagsMask = 0,
+    int? minExclusiveMessageId,
+    int? maxMessageId,
+    Set<int> excludedMessageIds = const {},
+    Set<int>? candidateReturnIds,
+    bool includeAlreadyRead = false,
+    bool returnMatchedIds = true,
+  }) async {
+    final whereVars = <Variable<Object>>[
+      Variable.withInt(accountId),
+    ];
+    final whereSql = StringBuffer('WHERE account_id = ?');
+    if (channelId != null) {
+      whereSql.write(' AND channel_id = ?');
+      whereVars.add(Variable.withInt(channelId));
+    }
+    if (topicKey != null) {
+      whereSql.write(' AND topic_key = ?');
+      whereVars.add(Variable.withString(topicKey));
+    }
+    if (dmKey != null) {
+      whereSql.write(' AND dm_key = ?');
+      whereVars.add(Variable.withString(dmKey));
+    }
+    if (anyFlagsMask != 0) {
+      whereSql.write(' AND (flags & ?) != 0');
+      whereVars.add(Variable.withInt(anyFlagsMask));
+    }
+    if (requiredFlagsMask != 0) {
+      whereSql.write(' AND (flags & ?) = ?');
+      whereVars.add(Variable.withInt(requiredFlagsMask));
+      whereVars.add(Variable.withInt(requiredFlagsMask));
+    }
+    if (minExclusiveMessageId != null) {
+      whereSql.write(' AND id > ?');
+      whereVars.add(Variable.withInt(minExclusiveMessageId));
+    }
+    if (maxMessageId != null) {
+      whereSql.write(' AND id <= ?');
+      whereVars.add(Variable.withInt(maxMessageId));
+    }
+    if (excludedMessageIds.isNotEmpty) {
+      whereSql.write(' AND id NOT IN (SELECT value FROM json_each(?))');
+      whereVars.add(Variable.withString(jsonEncode(excludedMessageIds.toList())));
+    }
+    if (!returnMatchedIds) {
+      await customUpdate(
+        'UPDATE stored_messages SET flags = flags | ? $whereSql AND (flags & ?) = 0',
+        variables: [
+          Variable.withInt(StoredMessageFlags.read),
+          ...whereVars,
+          Variable.withInt(StoredMessageFlags.read),
+        ],
+        updates: {storedMessages},
+      );
+      return const [];
+    }
+    if (includeAlreadyRead && candidateReturnIds != null) {
+      await customUpdate(
+        'UPDATE stored_messages SET flags = flags | ? $whereSql AND (flags & ?) = 0',
+        variables: [
+          Variable.withInt(StoredMessageFlags.read),
+          ...whereVars,
+          Variable.withInt(StoredMessageFlags.read),
+        ],
+        updates: {storedMessages},
+      );
+      if (candidateReturnIds.isEmpty) return const [];
+      final candRows = await customSelect(
+        'SELECT id FROM stored_messages $whereSql AND id IN (SELECT value FROM json_each(?))',
+        variables: [
+          ...whereVars,
+          Variable.withString(jsonEncode(candidateReturnIds.toList())),
+        ],
+      ).get();
+      return [for (final r in candRows) r.read<int>('id')];
+    }
+    final rows = await customSelect(
+      includeAlreadyRead
+        ? 'SELECT id, flags FROM stored_messages $whereSql'
+        : 'SELECT id, flags FROM stored_messages $whereSql AND (flags & ?) = 0',
+      variables: includeAlreadyRead
+        ? whereVars
+        : [...whereVars, Variable.withInt(StoredMessageFlags.read)],
+    ).get();
+    if (rows.isEmpty) return const [];
+    final hasAnyUnread = !includeAlreadyRead || rows.any(
+      (r) => (r.read<int>('flags') & StoredMessageFlags.read) == 0,
+    );
+    if (hasAnyUnread) {
+      await customUpdate(
+        'UPDATE stored_messages SET flags = flags | ? $whereSql AND (flags & ?) = 0',
+        variables: [
+          Variable.withInt(StoredMessageFlags.read),
+          ...whereVars,
+          Variable.withInt(StoredMessageFlags.read),
+        ],
+        updates: {storedMessages},
+      );
+    }
+    return [for (final r in rows) r.read<int>('id')];
+  }
+
+  /// Mark specific stored message rows in [messageIds] as read in SQLite.
+  Future<void> markStoredMessageIdsAsReadInTxn(
+    int accountId,
+    Iterable<int> messageIds,
+  ) async {
+    final list = messageIds.toList();
+    if (list.isEmpty) return;
+    await customUpdate(
+      'UPDATE stored_messages SET flags = flags | ? '
+      'WHERE account_id = ? AND id IN (SELECT value FROM json_each(?))',
+      variables: [
+        Variable.withInt(StoredMessageFlags.read),
+        Variable.withInt(accountId),
+        Variable.withString(jsonEncode(list)),
+      ],
+      updates: {storedMessages},
+    );
   }
 
   /// Store [snapshot] as its account's [ServerSnapshot], with [data],
@@ -1738,6 +2844,12 @@ class MessageDatabase extends _$MessageDatabase {
       await into(serverSnapshots).insertOnConflictUpdate(snapshot);
       await into(serverSnapshotBlobs).insertOnConflictUpdate(
         ServerSnapshotBlob(accountId: snapshot.accountId, data: data));
+      await pruneSentPendingMarkReadFromStoredEventsInTxn(
+        snapshot.accountId,
+        queueId: snapshot.queueId,
+        committedEventId: snapshot.lastEventId,
+        snapshotStored: true,
+      );
       return true;
     });
   }
@@ -1761,6 +2873,12 @@ class MessageDatabase extends _$MessageDatabase {
         queueId: queueId,
         lastEventId: lastEventId,
         data: data));
+      await pruneSentPendingMarkReadFromStoredEventsInTxn(
+        accountId,
+        queueId: queueId,
+        committedEventId: lastEventId,
+        persistedEventData: data,
+      );
     }
     return true;
   }
@@ -1792,6 +2910,9 @@ class MessageDatabase extends _$MessageDatabase {
     await (delete(serverEventBatches)
       ..where((b) => b.accountId.equals(accountId))
     ).go();
+    // Do NOT delete sent-overlay bridge rows here: the event log was truncated
+    // so the confirming `update_message_flags` events are no longer stored on
+    // disk; keep the bridge rows until a fresh `ServerSnapshot` is stored.
     return true;
   }
 
@@ -1986,4 +3107,32 @@ typedef ServerData = ({
   ServerSnapshot snapshot,
   Uint8List snapshotData,
   List<ServerEventBatch> eventBatches,
+});
+
+/// A persisted narrow mark-as-read task waiting to be replayed to the server,
+/// or retained as a local-only read overlay until its event batch is persisted.
+typedef PersistedPendingMarkReadNarrow = ({
+  int id,
+  String kind,
+  int? channelId,
+  String? topic,
+  int? withMessageId,
+  List<int>? dmRecipientIds,
+  String? keyword,
+  int? anchorId,
+  int? maxMessageId,
+  int? initialAnchorId,
+  int? initialMaxMessageId,
+  List<int> locallyMarkedIds,
+  List<int> excludedIds,
+  int? actionAfterEventId,
+  bool isSentOverlayOnly,
+});
+
+/// Persisted pending mark-as-read message IDs and narrow tasks for an account.
+typedef LoadedPendingMarkRead = ({
+  List<int> messageIds,
+  List<int> sentOverlayMessageIds,
+  Map<int, int> idActionEventIds,
+  List<PersistedPendingMarkReadNarrow> narrows,
 });

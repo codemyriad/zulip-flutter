@@ -11,11 +11,13 @@ import '../api/exception.dart';
 import '../api/model/events.dart';
 import '../api/model/initial_snapshot.dart';
 import '../api/model/model.dart';
+import '../api/model/narrow.dart';
 import '../api/route/channels.dart';
 import '../api/route/messages.dart';
 import '../log.dart';
 import 'binding.dart';
 import 'channel.dart';
+import 'localizations.dart';
 import 'message_coverage.dart';
 import 'message_database.dart';
 import 'message_db_effects.dart';
@@ -77,6 +79,10 @@ mixin MessageStore on ChannelStore {
   void unregisterMessageList(MessageListView view);
 
   void markReadFromScroll(Iterable<int> messageIds);
+
+  /// Mark all unread messages in [narrow] as read locally and enqueue
+  /// persistent background server synchronization.
+  void markNarrowAsReadAndQueue(Narrow narrow, {int? anchorId, int? maxMessageId});
 
   /// Makes a send-message request and starts an outbox lifecycle.
   ///
@@ -275,6 +281,13 @@ mixin ProxyMessageStore on MessageStore {
   void markReadFromScroll(Iterable<int> messageIds) =>
     messageStore.markReadFromScroll(messageIds);
   @override
+  void markNarrowAsReadAndQueue(Narrow narrow, {int? anchorId, int? maxMessageId}) =>
+    messageStore.markNarrowAsReadAndQueue(
+      narrow,
+      anchorId: anchorId,
+      maxMessageId: maxMessageId,
+    );
+  @override
   Future<void> sendMessage({required MessageDestination destination, required String content}) {
     return messageStore.sendMessage(destination: destination, content: content);
   }
@@ -370,10 +383,13 @@ class MessageStoreImpl extends HasChannelStore
     implements MessageSearchStore {
   MessageStoreImpl({
     required super.channels,
+    required this.unreads,
     required List<int> initialStarredMessages,
     int firstLocalMessageId = 1,
     int? initialMaxMessageId = 0,
     this.coverageEnabled = false,
+    MessageDbWriter? pendingMarkReadWriter,
+    int? pendingMarkReadAccountId,
   }) :
      messages = {},
      starredMessages = Set.of(initialStarredMessages),
@@ -383,12 +399,15 @@ class MessageStoreImpl extends HasChannelStore
        : initialStarredMessages.reduce(math.max),
      _initialSnapshotMaxMessageId = initialMaxMessageId,
      _knownMaxMessageId = initialMaxMessageId != null ? math.max(0, initialMaxMessageId) : 0 {
+    _pendingMarkReadWriter = pendingMarkReadWriter;
+    _pendingMarkReadAccountId = pendingMarkReadAccountId;
     _nextLocalMessageId = firstLocalMessageId;
     if (coverageEnabled) {
       _ensureCoverageBegun();
     }
   }
 
+  final Unreads unreads;
   final bool _initialStarredMessagesAtCap;
   final int? _initialStarredMaxId;
 
@@ -482,12 +501,26 @@ class MessageStoreImpl extends HasChannelStore
       completer.complete();
     }
     _markReadWakeCompleter = null;
+    _markReadRetrySubscription?.cancel();
+    _markReadRetrySubscription = null;
+    if (_listeningToConnectivityMonitor) {
+      connectivityMonitor.removeListener(_handleConnectivityMonitorChanged);
+      _listeningToConnectivityMonitor = false;
+    }
     _raceBuffer.closeAll();
     _disposeOutboxMessages();
     if (identical(_dbWriter?.onPoisoned, _handleWriterPoisoned)) {
       _dbWriter!.onPoisoned = null;
     }
     _carriedOverUnreadIds.clear();
+    _recentlyCompletedExplicitReadIds.clear();
+    _pendingMarkReadNarrows.clear();
+    _recentlyCompletedMarkReadNarrows.clear();
+    _markReadIdGeneration.clear();
+    _liveUnreadMaxEventIdById.clear();
+    _liveStarredAddMaxEventIdById.clear();
+    _liveMentionAddMaxEventIdById.clear();
+    _liveMovesIntoScope.clear();
     _disposed = true;
   }
 
@@ -513,8 +546,21 @@ class MessageStoreImpl extends HasChannelStore
 
   MessageDbWriter? _dbWriter;
   int? _dbAccountId;
+  MessageDbWriter? _pendingMarkReadWriter;
+  int? _pendingMarkReadAccountId;
+  ({String queueId, int lastEventId})? Function()? persistedEventBridgeInfo;
+  ({String queueId, int lastEventId}) Function()? currentEventCursorInfo;
+  void Function()? onPermanentMarkReadRejection;
   bool _dbActive = false;
   bool get dbActive => _dbActive && _dbWriter != null && !_dbWriter!.isPoisoned;
+
+  MessageDbWriter? get _effectivePendingMarkReadWriter =>
+    _dbWriter ?? _pendingMarkReadWriter;
+  int? get _effectivePendingMarkReadAccountId =>
+    _dbAccountId ?? _pendingMarkReadAccountId;
+  bool get _canPersistPendingMarkRead =>
+    _effectivePendingMarkReadWriter != null
+    && _effectivePendingMarkReadAccountId != null;
 
   /// Tear down message-DB and coverage state in memory when the experimental
   /// setting is turned off at runtime.
@@ -600,6 +646,9 @@ class MessageStoreImpl extends HasChannelStore
   void setReplayingEvents(bool value) {
     _replayingEvents = value;
   }
+
+  int _dispatchedEventCursorId = 0;
+  int get dispatchedEventCursorId => _dispatchedEventCursorId;
 
   bool _suppressCurrentEventDb = false;
   _PendingEventBatch? _pendingBatch;
@@ -1382,6 +1431,9 @@ class MessageStoreImpl extends HasChannelStore
   /// Configure per-event suppression flags before dispatching one [Event]
   /// inside the active batch.
   void beginBatchEvent({required int eventId, required bool fromQueuePoll}) {
+    if (eventId > _dispatchedEventCursorId) {
+      _dispatchedEventCursorId = eventId;
+    }
     _suppressCurrentEventDb = _replayingEvents
       || (fromQueuePoll
           && _coverageThroughEventId != null
@@ -1785,9 +1837,13 @@ class MessageStoreImpl extends HasChannelStore
     required String queueId,
     required int lastEventId,
     required Map<String, int> listedDmLatestIds,
+    bool fromFreshSnapshot = true,
+    bool applySentOverlays = true,
   }) async {
     _dbWriter = writer;
     _dbAccountId = accountId;
+    _pendingMarkReadWriter = writer;
+    _pendingMarkReadAccountId = accountId;
     coverageEnabled = true;
     var timedOut = false;
     try {
@@ -1798,14 +1854,12 @@ class MessageStoreImpl extends HasChannelStore
             throw StateError('Epoch start aborted after timeout/dispose');
           }
           final now = _nowSeconds();
-          if (wasPoisoned) {
+          final valid = await db.ensureAccountInTxn(
+            accountId: accountId, realmUrl: realmUrl, userId: userId);
+          if (wasPoisoned && valid != null) {
             await db.wipeAccount(accountId);
           }
-          final valid = wasPoisoned
-            ? null
-            : await db.ensureAccountInTxn(
-                accountId: accountId, realmUrl: realmUrl, userId: userId);
-          final loaded = valid != null
+          final loaded = (!wasPoisoned && valid != null)
             ? await db.loadAccountStateInTxn(accountId)
             : null;
           final stagingCoverage = _coverage.stage();
@@ -1882,6 +1936,12 @@ class MessageStoreImpl extends HasChannelStore
             throw StateError('Epoch start aborted after timeout/dispose');
           }
           final totalBodyBytes = await db.readTotalBodyBytesInTxn(accountId);
+          final pendingMarkRead = await db.loadPendingMarkReadInTxn(
+            accountId,
+            realmUrl: realmUrl,
+            userId: userId,
+            persistedQueueId: fromFreshSnapshot ? null : queueId,
+          );
           return (
             coverage: stagingCoverage,
             channelHistoryPublic: stagingChannelHistoryPublic,
@@ -1890,6 +1950,7 @@ class MessageStoreImpl extends HasChannelStore
             retentionRes: retentionRes,
             now: now,
             totalBodyBytes: totalBodyBytes,
+            pendingMarkRead: pendingMarkRead,
           );
         });
       }).timeout(_epochStartTimeout, onTimeout: () {
@@ -1905,6 +1966,13 @@ class MessageStoreImpl extends HasChannelStore
         } else {
           unawaited(writer.markPoisoned());
         }
+        unawaited(initPendingMarkReadOnly(
+          writer: writer,
+          accountId: accountId,
+          fromFreshSnapshot: fromFreshSnapshot,
+          applySentOverlays: applySentOverlays,
+          persistedQueueId: fromFreshSnapshot ? null : queueId,
+        ));
         return;
       }
       _coverage.adoptFrom(result.coverage);
@@ -1934,12 +2002,24 @@ class MessageStoreImpl extends HasChannelStore
       _confirmed = true;
       _dbActive = true;
       writer.onPoisoned = _handleWriterPoisoned;
+      _restorePersistedPendingMarkRead(
+        result.pendingMarkRead,
+        fromFreshSnapshot: fromFreshSnapshot,
+        applySentOverlays: applySentOverlays,
+      );
       _maybeScheduleEviction(result.totalBodyBytes);
     } catch (e, s) {
       assert(debugLog('initMessageDbFromRegister failed: $e\n$s'));
       _dbActive = false;
       _coverage.retainOnlyOpenViewSpans(const {}, isKeyTracked: (_) => false);
       unawaited(writer.markPoisoned());
+      unawaited(initPendingMarkReadOnly(
+        writer: writer,
+        accountId: accountId,
+        fromFreshSnapshot: fromFreshSnapshot,
+        applySentOverlays: applySentOverlays,
+        persistedQueueId: fromFreshSnapshot ? null : queueId,
+      ));
     }
   }
 
@@ -1957,9 +2037,15 @@ class MessageStoreImpl extends HasChannelStore
     required String queueId,
     required int ackEventId,
     bool eventLogSkipped = false,
+    Map<int, int> replayedRemoveReadMaxEventIds = const {},
+    Map<int, int> replayedStarredAddMaxEventIds = const {},
+    Map<int, int> replayedMentionAddMaxEventIds = const {},
+    List<({int origStreamId, int streamId, String topicKey, int eventId, List<int> messageIds})> replayedMovesIntoScope = const [],
   }) async {
     _dbWriter = writer;
     _dbAccountId = accountId;
+    _pendingMarkReadWriter = writer;
+    _pendingMarkReadAccountId = accountId;
     var timedOut = false;
     try {
       if (_disposed) return;
@@ -1969,14 +2055,12 @@ class MessageStoreImpl extends HasChannelStore
             throw StateError('Persisted epoch start aborted after timeout/dispose');
           }
           final now = _nowSeconds();
-          if (wasPoisoned) {
+          final valid = await db.ensureAccountInTxn(
+            accountId: accountId, realmUrl: realmUrl, userId: userId);
+          if (wasPoisoned && valid != null) {
             await db.wipeAccount(accountId);
           }
-          final valid = wasPoisoned
-            ? null
-            : await db.ensureAccountInTxn(
-                accountId: accountId, realmUrl: realmUrl, userId: userId);
-          var loaded = valid != null
+          var loaded = (!wasPoisoned && valid != null)
             ? await db.loadAccountStateInTxn(accountId)
             : null;
           final stagingCoverage = _coverage.stage();
@@ -2042,6 +2126,12 @@ class MessageStoreImpl extends HasChannelStore
               throw StateError('Persisted epoch start aborted');
             }
             final totalBodyBytes = await db.readTotalBodyBytesInTxn(accountId);
+            final pendingMarkRead = await db.loadPendingMarkReadInTxn(
+              accountId,
+              realmUrl: realmUrl,
+              userId: userId,
+              persistedQueueId: queueId,
+            );
             return (
               coverage: stagingCoverage,
               channelHistoryPublic: stagingChannelHistoryPublic,
@@ -2053,6 +2143,7 @@ class MessageStoreImpl extends HasChannelStore
               throughEventId: loaded.account.appliedThroughEventId!,
               lastLiveAt: loaded.account.lastLiveAt,
               totalBodyBytes: totalBodyBytes,
+              pendingMarkRead: pendingMarkRead,
             );
           }
 
@@ -2164,6 +2255,12 @@ class MessageStoreImpl extends HasChannelStore
             throw StateError('Persisted epoch start aborted');
           }
           final totalBodyBytes = await db.readTotalBodyBytesInTxn(accountId);
+          final pendingMarkRead = await db.loadPendingMarkReadInTxn(
+            accountId,
+            realmUrl: realmUrl,
+            userId: userId,
+            persistedQueueId: queueId,
+          );
           return (
             coverage: stagingCoverage,
             channelHistoryPublic: stagingChannelHistoryPublic,
@@ -2175,6 +2272,7 @@ class MessageStoreImpl extends HasChannelStore
             throughEventId: ackEventId,
             lastLiveAt: loaded?.account.lastLiveAt,
             totalBodyBytes: totalBodyBytes,
+            pendingMarkRead: pendingMarkRead,
           );
         });
       }).timeout(_epochStartTimeout, onTimeout: () {
@@ -2190,6 +2288,16 @@ class MessageStoreImpl extends HasChannelStore
         } else {
           unawaited(writer.markPoisoned());
         }
+        unawaited(initPendingMarkReadOnly(
+          writer: writer,
+          accountId: accountId,
+          fromFreshSnapshot: false,
+          persistedQueueId: queueId,
+          replayedRemoveReadMaxEventIds: replayedRemoveReadMaxEventIds,
+          replayedStarredAddMaxEventIds: replayedStarredAddMaxEventIds,
+          replayedMentionAddMaxEventIds: replayedMentionAddMaxEventIds,
+          replayedMovesIntoScope: replayedMovesIntoScope,
+        ));
         return;
       }
       _coverage.adoptFrom(result.coverage);
@@ -2222,13 +2330,134 @@ class MessageStoreImpl extends HasChannelStore
       coverageEnabled = true;
       _dbActive = true;
       writer.onPoisoned = _handleWriterPoisoned;
+      _restorePersistedPendingMarkRead(
+        result.pendingMarkRead,
+        fromFreshSnapshot: false,
+        replayedRemoveReadMaxEventIds: replayedRemoveReadMaxEventIds,
+        replayedStarredAddMaxEventIds: replayedStarredAddMaxEventIds,
+        replayedMentionAddMaxEventIds: replayedMentionAddMaxEventIds,
+        replayedMovesIntoScope: replayedMovesIntoScope,
+      );
       _maybeScheduleEviction(result.totalBodyBytes);
     } catch (e, s) {
       assert(debugLog('initMessageDbFromPersisted failed: $e\n$s'));
       _dbActive = false;
       _coverage.retainOnlyOpenViewSpans(const {}, isKeyTracked: (_) => false);
       unawaited(writer.markPoisoned());
+      unawaited(initPendingMarkReadOnly(
+        writer: writer,
+        accountId: accountId,
+        fromFreshSnapshot: false,
+        persistedQueueId: queueId,
+        replayedRemoveReadMaxEventIds: replayedRemoveReadMaxEventIds,
+        replayedStarredAddMaxEventIds: replayedStarredAddMaxEventIds,
+        replayedMentionAddMaxEventIds: replayedMentionAddMaxEventIds,
+        replayedMovesIntoScope: replayedMovesIntoScope,
+      ));
     }
+  }
+
+  /// Load and restore persisted pending mark-as-read work when the optional
+  /// message cache is disabled.
+  Future<void> initPendingMarkReadOnly({
+    required MessageDbWriter writer,
+    required int accountId,
+    required bool fromFreshSnapshot,
+    bool applySentOverlays = true,
+    String? persistedQueueId,
+    Future<bool> Function()? hasExistingDatabase,
+    Map<int, int> replayedRemoveReadMaxEventIds = const {},
+    Map<int, int> replayedStarredAddMaxEventIds = const {},
+    Map<int, int> replayedMentionAddMaxEventIds = const {},
+    List<({int origStreamId, int streamId, String topicKey, int eventId, List<int> messageIds})> replayedMovesIntoScope = const [],
+  }) async {
+    _pendingMarkReadWriter = writer;
+    _pendingMarkReadAccountId = accountId;
+    if (_disposed) {
+      _pendingMarkReadLoadFuture = Future.value(false);
+      return;
+    }
+    final loadFuture = () async {
+      if (hasExistingDatabase != null) {
+        final bool exists;
+        try {
+          exists = await hasExistingDatabase();
+        } catch (_) {
+          if (!_disposed) markPendingMarkReadRestoreSkipped();
+          return false;
+        }
+        if (_disposed) return false;
+        if (!exists) {
+          markPendingMarkReadRestoreSkipped();
+          return true;
+        }
+      }
+      LoadedPendingMarkRead? loaded = await writer.enqueueAuxiliary(
+        (db) => db.transaction(() => db.loadPendingMarkReadInTxn(
+          accountId,
+          realmUrl: realmUrl,
+          userId: selfUserId,
+          persistedQueueId: persistedQueueId,
+        )),
+      );
+      // Retry once if the first auxiliary open/read returned null transiently.
+      if (loaded == null && !_disposed) {
+        loaded = await writer.enqueueAuxiliary(
+          (db) => db.transaction(() => db.loadPendingMarkReadInTxn(
+            accountId,
+            realmUrl: realmUrl,
+            userId: selfUserId,
+            persistedQueueId: persistedQueueId,
+          )),
+        );
+      }
+      if (_disposed) return false;
+      if (loaded == null) {
+        markPendingMarkReadRestoreSkipped();
+        return false;
+      }
+      _restorePersistedPendingMarkRead(
+        loaded,
+        fromFreshSnapshot: fromFreshSnapshot,
+        applySentOverlays: applySentOverlays,
+        replayedRemoveReadMaxEventIds: replayedRemoveReadMaxEventIds,
+        replayedStarredAddMaxEventIds: replayedStarredAddMaxEventIds,
+        replayedMentionAddMaxEventIds: replayedMentionAddMaxEventIds,
+        replayedMovesIntoScope: replayedMovesIntoScope,
+      );
+      return true;
+    }();
+    _pendingMarkReadLoadFuture = loadFuture;
+    final loadedOk = await loadFuture;
+    if (loadedOk) {
+      if (_pendingMarkReadPromotionCommitFuture case final commitFuture?) {
+        await commitFuture;
+      }
+    }
+  }
+
+  /// Clear transient pre-restore event buffers when there is no persisted
+  /// pending mark-as-read state to load.
+  void markPendingMarkReadRestoreSkipped() {
+    _pendingMarkReadRestored = true;
+    _liveStarredAddMaxEventIdById.clear();
+    _liveMentionAddMaxEventIdById.clear();
+    _liveMovesIntoScope.clear();
+  }
+
+  /// Wait for any pending mark-as-read restore and narrow-to-explicit-ID
+  /// promotion commits to finish, returning `false` if restore or promotion
+  /// failed to commit durably.
+  Future<bool> awaitPendingMarkReadRestoreCommitted() async {
+    if (_pendingMarkReadLoadFuture case final loadFuture?) {
+      final loadedOk = await loadFuture.catchError((_) => false);
+      if (!loadedOk) return false;
+    }
+    if (_pendingMarkReadPromotionCommitFuture case final commitFuture?) {
+      final committedOk = await commitFuture.catchError((_) => false);
+      if (!committedOk) return false;
+    }
+    return true;
   }
 
   void closeFetchTicket(FetchTicket ticket) {
@@ -2239,44 +2468,1903 @@ class MessageStoreImpl extends HasChannelStore
   static const _markReadOnScrollDebounceDuration = Duration(milliseconds: 500);
   final _markReadOnScrollQueue = _MarkReadOnScrollQueue();
   final Set<int> _carriedOverUnreadIds = {};
+  final Set<int> _recentlyCompletedExplicitReadIds = {};
+  final QueueList<_PendingMarkReadNarrowTask> _pendingMarkReadNarrows = QueueList();
+  final QueueList<_PendingMarkReadNarrowTask> _recentlyCompletedMarkReadNarrows = QueueList();
+  final Map<int, int> _markReadIdGeneration = {};
+  final Map<int, int> _liveUnreadMaxEventIdById = {};
+  final Map<int, int> _liveStarredAddMaxEventIdById = {};
+  final Map<int, int> _liveMentionAddMaxEventIdById = {};
+  final List<({int origStreamId, int streamId, String topicKey, int eventId, List<int> messageIds})> _liveMovesIntoScope = [];
+  bool _pendingMarkReadRestored = false;
+  int _nextMarkReadIdGen = 0;
+  Future<bool>? _pendingMarkReadLoadFuture;
+  Future<bool>? _pendingMarkReadPromotionCommitFuture;
   bool _markReadOnScrollBusy = false;
   bool _isRecoveringEventStream = false;
+  bool _markReadFlushPausedForPollCatchUp = false;
   Completer<void>? _markReadWakeCompleter;
+  StreamSubscription<void>? _markReadRetrySubscription;
+  bool _listeningToConnectivityMonitor = false;
   BackoffMachine? _markReadBackoffMachine;
   Timer? _markReadDebounceTimer;
   Completer<void>? _markReadDebounceCompleter;
 
-  List<int> takePendingMarkReadIds() {
-    final result = <int>[
+  void _handleConnectivityMonitorChanged() {
+    if (connectivityMonitor.hasConnectivity) {
+      _wakeMarkReadLoop();
+    }
+  }
+
+  void _ensureListeningToMarkReadRetrySignals() {
+    if (!_listeningToConnectivityMonitor) {
+      connectivityMonitor.addListener(_handleConnectivityMonitorChanged);
+      _listeningToConnectivityMonitor = true;
+    }
+    _markReadRetrySubscription ??= connectivityMonitor.retrySignals.listen((_) {
+      _wakeMarkReadLoop();
+    });
+  }
+
+  void _wakeMarkReadLoop() {
+    if (_markReadWakeCompleter case final completer? when !completer.isCompleted) {
+      completer.complete();
+    }
+    _markReadWakeCompleter = null;
+  }
+
+  void setMarkReadFlushPausedForPollCatchUp(bool value) {
+    if (_markReadFlushPausedForPollCatchUp == value) return;
+    _markReadFlushPausedForPollCatchUp = value;
+    if (!value) {
+      _wakeMarkReadLoop();
+    }
+  }
+
+  int _bumpMarkReadIdGen(int id) =>
+    _markReadIdGeneration[id] = ++_nextMarkReadIdGen;
+
+  void _recordRecentlyCompletedNarrowTask(_PendingMarkReadNarrowTask task) {
+    if (task.locallyMarkedIds.isEmpty && task.pendingDbMatchCount == 0) return;
+    _recentlyCompletedMarkReadNarrows.removeWhere(
+      (t) => identical(t, task) || (task.dbRowId != null && t.dbRowId == task.dbRowId));
+    _recentlyCompletedMarkReadNarrows.addLast(task);
+  }
+
+  void Function()? preparePendingMarkReadHandoffTo(MessageStoreImpl successor) {
+    final ids = <int>[
       for (final id in _markReadOnScrollQueue.iterable)
-        if (messages[id] != null
-            ? !messages[id]!.flags.contains(MessageFlag.read)
-            : _carriedOverUnreadIds.contains(id))
+        if (_carriedOverUnreadIds.contains(id)
+            || (messages[id] != null && !messages[id]!.flags.contains(MessageFlag.read)))
           id,
+    ];
+    final completedExplicitIds = _recentlyCompletedExplicitReadIds.toList();
+    final narrows = <_PendingMarkReadNarrowTask>[
+      for (final task in _pendingMarkReadNarrows)
+        if (!task.completed) task,
+    ];
+    final completedNarrows = <_PendingMarkReadNarrowTask>[
+      for (final task in _recentlyCompletedMarkReadNarrows)
+        if (task.locallyMarkedIds.isNotEmpty || task.pendingDbMatchCount > 0) task,
     ];
     _markReadOnScrollQueue.clear();
     _carriedOverUnreadIds.clear();
-    return result;
+    _recentlyCompletedExplicitReadIds.clear();
+    _pendingMarkReadNarrows.clear();
+    _recentlyCompletedMarkReadNarrows.clear();
+    if (ids.isEmpty
+        && completedExplicitIds.isEmpty
+        && narrows.isEmpty
+        && completedNarrows.isEmpty) {
+      return null;
+    }
+    return () => successor._restoreCarriedOverMarkReadWork(
+      messageIds: ids,
+      recentlyCompletedMessageIds: completedExplicitIds,
+      narrows: narrows,
+      recentlyCompletedNarrows: completedNarrows,
+    );
   }
 
-  void enqueueCarriedOverMarkReadIds(Iterable<int> messageIds) {
+  void _restoreCarriedOverMarkReadWork({
+    required List<int> messageIds,
+    List<int> recentlyCompletedMessageIds = const [],
+    required List<_PendingMarkReadNarrowTask> narrows,
+    List<_PendingMarkReadNarrowTask> recentlyCompletedNarrows = const [],
+  }) {
     assert(!_disposed);
-    final ids = messageIds.toList();
-    if (ids.isEmpty) return;
-    _carriedOverUnreadIds.addAll(ids);
-    markReadFromScroll(ids);
+    for (final id in recentlyCompletedMessageIds) {
+      if (_liveUnreadMaxEventIdById.containsKey(id)) continue;
+      if (_confirmed
+          && !(unreads.isUnread(id) ?? false)
+          && (messages[id] == null || messages[id]!.flags.contains(MessageFlag.read))) {
+        continue;
+      }
+      _recentlyCompletedExplicitReadIds.add(id);
+    }
+    for (final completedTask in recentlyCompletedNarrows) {
+      if (_confirmed) {
+        completedTask.locallyMarkedIds.removeWhere(
+          (id) => !(unreads.isUnread(id) ?? false)
+            && (messages[id] == null || messages[id]!.flags.contains(MessageFlag.read)));
+      }
+      if (completedTask.locallyMarkedIds.isNotEmpty
+          || completedTask.pendingDbMatchCount > 0) {
+        _recordRecentlyCompletedNarrowTask(completedTask);
+      }
+    }
+    // Classify carried-over explicit message IDs BEFORE applying narrow tasks
+    // locally, and treat IDs already queued on this replacement store (e.g.
+    // restored from SQLite during init) as still pending so their DB rows are
+    // never misclassified as already read on the server.
+    final stillUnreadIds = <int>[];
+    final alreadyReadOnServer = <int>[];
+    for (final id in messageIds) {
+      if (!_confirmed
+          || _carriedOverUnreadIds.contains(id)
+          || _markReadOnScrollQueue.contains(id)
+          || (unreads.isUnread(id) ?? true)
+          || (messages[id] != null && !messages[id]!.flags.contains(MessageFlag.read))) {
+        stillUnreadIds.add(id);
+      } else {
+        alreadyReadOnServer.add(id);
+      }
+    }
+
+    final trimmedLocalIdsByRowId = <int, List<int>>{};
+    final tasksPendingPromotionTrim = <_PendingMarkReadNarrowTask, List<int>>{};
+    for (final handedOffTask in narrows) {
+      if (handedOffTask.completed) continue;
+      final trackMoves =
+        handedOffTask.narrow is TopicNarrow || handedOffTask.narrow is ChannelNarrow;
+      if (_confirmed && trackMoves && handedOffTask.locallyMarkedIds.isNotEmpty) {
+        final promotedFromHandoff = <int>[];
+        for (final id in handedOffTask.locallyMarkedIds) {
+          if (handedOffTask.excludedIds.contains(id)
+              || _liveUnreadMaxEventIdById.containsKey(id)) {
+            continue;
+          }
+          final unreadState = unreads.isUnread(id);
+          if (unreadState == true) {
+            final loc = unreads.narrowForUnreadMessageId(id);
+            final stillInNarrow = switch (handedOffTask.narrow) {
+              ChannelNarrow(:final channelId) =>
+                loc is TopicNarrow && loc.channelId == channelId,
+              TopicNarrow(:final channelId, :final topic) =>
+                loc is TopicNarrow
+                && loc.channelId == channelId
+                && serverTopicFold(loc.topic.apiName) == serverTopicFold(topic.apiName),
+              _ => true,
+            };
+            if (!stillInNarrow) {
+              promotedFromHandoff.add(id);
+            }
+          } else if (unreadState == null) {
+            final msg = messages[id];
+            if (msg == null || !msg.flags.contains(MessageFlag.read)) {
+              promotedFromHandoff.add(id);
+            }
+          }
+        }
+        if (promotedFromHandoff.isNotEmpty) {
+          handedOffTask.locallyMarkedIds.removeAll(promotedFromHandoff);
+          handedOffTask.pendingPromotionIds.addAll(promotedFromHandoff);
+          tasksPendingPromotionTrim[handedOffTask] = promotedFromHandoff;
+          stillUnreadIds.addAll(promotedFromHandoff);
+          if (handedOffTask.dbRowId case final rowId?) {
+            (trimmedLocalIdsByRowId[rowId] ??= []).addAll(promotedFromHandoff);
+          }
+        }
+      }
+      _applyNarrowReadLocally(
+        handedOffTask.narrow,
+        minExclusiveMessageId: handedOffTask.initialAnchorId,
+        maxMessageId: handedOffTask.initialMaxMessageId,
+        excludedMessageIds: handedOffTask.excludedIds,
+        persistCachedMessagesToDb: true,
+        trackAffectedIdsOnTask: handedOffTask,
+      );
+      final existing = _pendingMarkReadNarrows.firstWhereOrNull(
+        (t) => identical(t, handedOffTask)
+          || (handedOffTask.dbRowId != null && t.dbRowId == handedOffTask.dbRowId)
+          || (t.narrow == handedOffTask.narrow
+              && t.initialMaxMessageId == handedOffTask.initialMaxMessageId));
+      if (existing != null) {
+        if (!identical(existing, handedOffTask)) {
+          existing.locallyMarkedIds.addAll(handedOffTask.locallyMarkedIds);
+          existing.pendingPromotionIds.addAll(handedOffTask.pendingPromotionIds);
+          if (tasksPendingPromotionTrim.remove(handedOffTask) case final movedTrim?) {
+            (tasksPendingPromotionTrim[existing] ??= []).addAll(movedTrim);
+          }
+          existing.excludedIds.addAll(handedOffTask.excludedIds);
+          existing.locallyMarkedIds.removeAll(existing.excludedIds);
+          existing.pendingPromotionIds.removeAll(existing.excludedIds);
+          if (existing.dbRowId == null && handedOffTask.dbRowId != null) {
+            existing.dbRowId = handedOffTask.dbRowId;
+          } else if (existing.dbRowId != null
+              && handedOffTask.dbRowId != null
+              && existing.dbRowId != handedOffTask.dbRowId) {
+            _enqueueDeletePendingMarkReadNarrowFromDb(handedOffTask.dbRowId);
+          }
+          // Mark the superseded handed-off task completed so any in-flight
+          // insert queued on the old store deletes its duplicate row once it
+          // obtains a rowId.
+          handedOffTask.completed = true;
+        }
+        if (handedOffTask.anchorId != null
+            && (existing.anchorId == null || handedOffTask.anchorId! > existing.anchorId!)) {
+          existing.anchorId = handedOffTask.anchorId;
+        }
+        if (handedOffTask.maxMessageId != null
+            && (existing.maxMessageId == null || handedOffTask.maxMessageId! < existing.maxMessageId!)) {
+          existing.maxMessageId = handedOffTask.maxMessageId;
+        }
+        _enqueueUpdatePendingMarkReadNarrowProgressInDb(existing);
+      } else {
+        _pendingMarkReadNarrows.add(handedOffTask);
+        if (handedOffTask.dbRowId == null && !handedOffTask.insertEnqueued) {
+          _enqueueInsertPendingMarkReadNarrowToDb(handedOffTask);
+        }
+      }
+    }
+
+    if (alreadyReadOnServer.isNotEmpty) {
+      _enqueueDeletePendingMarkReadIdsFromDbIfNotQueued(alreadyReadOnServer);
+    }
+    if (stillUnreadIds.isNotEmpty) {
+      _applyMessageIdsReadLocally(
+        stillUnreadIds,
+        persistCachedMessagesToDb: true,
+        persistPendingIdsToDb: true,
+        removeLocallyMarkedIdsByNarrowRowId: trimmedLocalIdsByRowId,
+        clearPendingPromotionIdsByTask: tasksPendingPromotionTrim,
+      );
+      _carriedOverUnreadIds.addAll(stillUnreadIds);
+      _markReadOnScrollQueue.addAll(stillUnreadIds);
+    }
+    if (_markReadOnScrollQueue.isNotEmpty || _pendingMarkReadNarrows.isNotEmpty) {
+      _startMarkReadFlushLoop();
+    }
+  }
+
+  void _restorePersistedPendingMarkRead(
+    LoadedPendingMarkRead persisted, {
+    required bool fromFreshSnapshot,
+    bool applySentOverlays = true,
+    Map<int, int> replayedRemoveReadMaxEventIds = const {},
+    Map<int, int> replayedStarredAddMaxEventIds = const {},
+    Map<int, int> replayedMentionAddMaxEventIds = const {},
+    List<({int origStreamId, int streamId, String topicKey, int eventId, List<int> messageIds})> replayedMovesIntoScope = const [],
+  }) {
+    if (_disposed) return;
+    var anyWork = false;
+    final effectiveRemoveReadMaxEventIds = <int, int>{
+      if (!fromFreshSnapshot) ...replayedRemoveReadMaxEventIds,
+    };
+    for (final entry in _liveUnreadMaxEventIdById.entries) {
+      final prev = effectiveRemoveReadMaxEventIds[entry.key];
+      if (prev == null || entry.value > prev) {
+        effectiveRemoveReadMaxEventIds[entry.key] = entry.value;
+      }
+    }
+    final effectiveStarredAddMaxEventIds = <int, int>{
+      if (!fromFreshSnapshot) ...replayedStarredAddMaxEventIds,
+    };
+    for (final entry in _liveStarredAddMaxEventIdById.entries) {
+      final prev = effectiveStarredAddMaxEventIds[entry.key];
+      if (prev == null || entry.value > prev) {
+        effectiveStarredAddMaxEventIds[entry.key] = entry.value;
+      }
+    }
+    final effectiveMentionAddMaxEventIds = <int, int>{
+      if (!fromFreshSnapshot) ...replayedMentionAddMaxEventIds,
+    };
+    for (final entry in _liveMentionAddMaxEventIdById.entries) {
+      final prev = effectiveMentionAddMaxEventIds[entry.key];
+      if (prev == null || entry.value > prev) {
+        effectiveMentionAddMaxEventIds[entry.key] = entry.value;
+      }
+    }
+    final effectiveMovesIntoScope = [
+      if (!fromFreshSnapshot) ...replayedMovesIntoScope,
+      ..._liveMovesIntoScope,
+    ];
+
+    // Classify persisted explicit message IDs BEFORE applying narrow overlays
+    // locally so IDs covered by a restored narrow keep their own pending rows
+    // until sent. If an unsent pending read was queued at `actionEventId` and a
+    // stored or live `remove read` event with `id > actionEventId` arrived, the
+    // newer `mark as unread` supersedes the older pending read.
+    final stillUnread = <int>[];
+    final promotedFromFreshSnapshot = <int>{};
+    final narrowRowIdsToDeleteAfterPromotion = <int>[];
+    final trimmedLocalIdsByNarrowRowId = <int, List<int>>{};
+    final tasksPendingPromotionTrim = <_PendingMarkReadNarrowTask, List<int>>{};
+    final obsoleteIdsToDelete = <int>[];
+    for (final id in persisted.messageIds) {
+      final remEv = effectiveRemoveReadMaxEventIds[id];
+      final queuedEv = persisted.idActionEventIds[id];
+      final supersededByRemove = remEv != null
+        && ((queuedEv != null && remEv > queuedEv)
+            || (queuedEv == null && _liveUnreadMaxEventIdById.containsKey(id)));
+      if (supersededByRemove) {
+        if (!_markReadOnScrollQueue.contains(id)) {
+          obsoleteIdsToDelete.add(id);
+        }
+        continue;
+      }
+      if (!fromFreshSnapshot
+          || _carriedOverUnreadIds.contains(id)
+          || _markReadOnScrollQueue.contains(id)
+          || (unreads.isUnread(id) ?? true)
+          || (messages[id] != null && !messages[id]!.flags.contains(MessageFlag.read))) {
+        stillUnread.add(id);
+      } else {
+        obsoleteIdsToDelete.add(id);
+      }
+    }
+
+    // On unconfirmed persisted startup (`!fromFreshSnapshot && applySentOverlays`),
+    // re-apply HTTP-sent bridge rows after replaying stored event batches,
+    // excluding any message IDs whose replayed or live `remove read` event
+    // postdates `sentAfterEventId` (and pruning those superseded sent-overlay rows).
+    if (!fromFreshSnapshot
+        && applySentOverlays
+        && persisted.sentOverlayMessageIds.isNotEmpty) {
+      final activeSentOverlayIds = <int>[];
+      for (final id in persisted.sentOverlayMessageIds) {
+        final remEv = effectiveRemoveReadMaxEventIds[id];
+        final sentEv = persisted.idActionEventIds[id];
+        if (remEv != null && (sentEv == null || remEv > sentEv)) {
+          if (!_markReadOnScrollQueue.contains(id)) {
+            obsoleteIdsToDelete.add(id);
+          }
+        } else {
+          activeSentOverlayIds.add(id);
+        }
+      }
+      if (activeSentOverlayIds.isNotEmpty) {
+        _recentlyCompletedExplicitReadIds.addAll(activeSentOverlayIds);
+        _applyMessageIdsReadLocally(
+          activeSentOverlayIds,
+          persistCachedMessagesToDb: true,
+          persistPendingIdsToDb: false,
+        );
+      }
+    }
+
+    for (final row in persisted.narrows) {
+      final narrow = _decodePersistedPendingNarrow(row);
+      if (narrow == null) {
+        _enqueueDeletePendingMarkReadNarrowFromDb(row.id);
+        continue;
+      }
+      final trackMoves = narrow is TopicNarrow || narrow is ChannelNarrow;
+      final newlyExcludedFromReplay = <int>{
+        for (final entry in effectiveRemoveReadMaxEventIds.entries)
+          if (row.actionAfterEventId != null
+              ? entry.value > row.actionAfterEventId!
+              : (row.isSentOverlayOnly || _liveUnreadMaxEventIdById.containsKey(entry.key)))
+            entry.key,
+        if (row.isSentOverlayOnly && !fromFreshSnapshot) ...[
+          for (final move in effectiveMovesIntoScope)
+            if ((row.actionAfterEventId == null || move.eventId > row.actionAfterEventId!)
+                && switch (narrow) {
+                  ChannelNarrow(:final channelId) =>
+                    channelId == move.streamId && move.origStreamId != move.streamId,
+                  TopicNarrow(:final channelId, :final topic) =>
+                    channelId == move.streamId
+                    && serverTopicFold(topic.apiName) == move.topicKey,
+                  _ => false,
+                })
+              ...move.messageIds,
+          if (narrow is StarredMessagesNarrow)
+            for (final entry in effectiveStarredAddMaxEventIds.entries)
+              if (row.actionAfterEventId == null || entry.value > row.actionAfterEventId!)
+                entry.key,
+          if (narrow is MentionsNarrow)
+            for (final entry in effectiveMentionAddMaxEventIds.entries)
+              if (row.actionAfterEventId == null || entry.value > row.actionAfterEventId!)
+                entry.key,
+        ],
+      };
+      final effectiveExcludedIds = <int>{
+        ...row.excludedIds,
+        ...newlyExcludedFromReplay,
+      };
+      if (newlyExcludedFromReplay.isNotEmpty
+          && !newlyExcludedFromReplay.every(row.excludedIds.contains)) {
+        _enqueueAppendExcludedIdsToPendingNarrowsInDb(
+          newlyExcludedFromReplay,
+          rowId: row.id,
+        );
+      }
+      if (row.isSentOverlayOnly) {
+        if (fromFreshSnapshot) {
+          // On a fresh `/register` snapshot (`persistedQueueId == null`), a
+          // sent topic/channel narrow may have raced on the server with a move
+          // that occurred before the narrow executed. Promote any tracked IDs
+          // that moved out (or whose unread status is omitted because
+          // `oldUnreadsMissing` is true, erring on keeping user-read messages
+          // read across the expired-queue gap) into the explicit-ID queue.
+          if (trackMoves && row.locallyMarkedIds.isNotEmpty) {
+            for (final id in row.locallyMarkedIds) {
+              if (effectiveExcludedIds.contains(id)
+                  || _liveUnreadMaxEventIdById.containsKey(id)) {
+                continue;
+              }
+              final unreadState = unreads.isUnread(id);
+              if (unreadState == true) {
+                final loc = unreads.narrowForUnreadMessageId(id);
+                final stillInNarrow = switch (narrow) {
+                  ChannelNarrow(:final channelId) =>
+                    loc is TopicNarrow && loc.channelId == channelId,
+                  TopicNarrow(:final channelId, :final topic) =>
+                    loc is TopicNarrow
+                    && loc.channelId == channelId
+                    && serverTopicFold(loc.topic.apiName) == serverTopicFold(topic.apiName),
+                  _ => true,
+                };
+                if (!stillInNarrow) {
+                  promotedFromFreshSnapshot.add(id);
+                }
+              } else if (unreadState == null) {
+                final msg = messages[id];
+                if (msg == null || !msg.flags.contains(MessageFlag.read)) {
+                  promotedFromFreshSnapshot.add(id);
+                }
+              }
+            }
+          }
+          narrowRowIdsToDeleteAfterPromotion.add(row.id);
+          continue;
+        }
+        if (applySentOverlays) {
+          final sentTask = row.locallyMarkedIds.isNotEmpty
+            ? _PendingMarkReadNarrowTask(
+                narrow: narrow,
+                anchorId: row.anchorId,
+                maxMessageId: row.maxMessageId,
+                initialAnchorId: row.initialAnchorId,
+                initialMaxMessageId: row.initialMaxMessageId,
+                hasExplicitInitialBounds: true,
+                locallyMarkedIds: {
+                  for (final id in row.locallyMarkedIds)
+                    if (!effectiveExcludedIds.contains(id)) id,
+                },
+                excludedIds: effectiveExcludedIds,
+                dbRowId: row.id,
+                insertEnqueued: true,
+              )
+            : null;
+          if (sentTask != null) {
+            sentTask.completed = true;
+            _recordRecentlyCompletedNarrowTask(sentTask);
+          }
+          // Restrict `includeAlreadyReadStoredMessages` to currently tracked
+          // unreads so restore never scans already-read history.
+          final Set<int>? restrictToUnreads =
+            (narrow is MentionsNarrow || narrow is StarredMessagesNarrow)
+              ? unreads.trackedUnreadMessageIds
+              : null;
+          _applyNarrowReadLocally(
+            narrow,
+            minExclusiveMessageId: row.initialAnchorId,
+            maxMessageId: row.initialMaxMessageId,
+            excludedMessageIds: effectiveExcludedIds,
+            restrictReturnMatchedIdsTo: restrictToUnreads,
+            persistCachedMessagesToDb: true,
+            includeAlreadyReadStoredMessages: restrictToUnreads != null && restrictToUnreads.isNotEmpty,
+            trackAffectedIdsOnTask: sentTask,
+          );
+        }
+        continue;
+      }
+      final remainingRowLocalIds = <int>{...row.locallyMarkedIds};
+      final promotedFromUnsentRow = <int>[];
+      if (trackMoves && remainingRowLocalIds.isNotEmpty) {
+        if (fromFreshSnapshot) {
+          for (final id in row.locallyMarkedIds) {
+            if (effectiveExcludedIds.contains(id)
+                || _liveUnreadMaxEventIdById.containsKey(id)) {
+              remainingRowLocalIds.remove(id);
+              continue;
+            }
+            final unreadState = unreads.isUnread(id);
+            if (unreadState == true) {
+              final loc = unreads.narrowForUnreadMessageId(id);
+              final stillInNarrow = switch (narrow) {
+                ChannelNarrow(:final channelId) =>
+                  loc is TopicNarrow && loc.channelId == channelId,
+                TopicNarrow(:final channelId, :final topic) =>
+                  loc is TopicNarrow
+                  && loc.channelId == channelId
+                  && serverTopicFold(loc.topic.apiName) == serverTopicFold(topic.apiName),
+                _ => true,
+              };
+              if (!stillInNarrow) {
+                remainingRowLocalIds.remove(id);
+                promotedFromUnsentRow.add(id);
+              }
+            } else if (unreadState == null) {
+              final msg = messages[id];
+              if (msg == null || !msg.flags.contains(MessageFlag.read)) {
+                remainingRowLocalIds.remove(id);
+                promotedFromUnsentRow.add(id);
+              }
+            }
+          }
+        } else if (!fromFreshSnapshot && effectiveMovesIntoScope.isNotEmpty) {
+          for (final move in effectiveMovesIntoScope) {
+            if (row.actionAfterEventId != null && move.eventId <= row.actionAfterEventId!) {
+              continue;
+            }
+            final movedOutsideNarrow = switch (narrow) {
+              ChannelNarrow(:final channelId) => move.streamId != channelId,
+              TopicNarrow(:final channelId, :final topic) =>
+                move.streamId != channelId
+                || serverTopicFold(topic.apiName) != move.topicKey,
+              _ => false,
+            };
+            if (!movedOutsideNarrow) continue;
+            for (final id in move.messageIds) {
+              if (!effectiveExcludedIds.contains(id)
+                  && !_liveUnreadMaxEventIdById.containsKey(id)
+                  && remainingRowLocalIds.remove(id)) {
+                promotedFromUnsentRow.add(id);
+              }
+            }
+          }
+        }
+        if (promotedFromUnsentRow.isNotEmpty) {
+          promotedFromFreshSnapshot.addAll(promotedFromUnsentRow);
+          (trimmedLocalIdsByNarrowRowId[row.id] ??= []).addAll(promotedFromUnsentRow);
+        }
+      }
+      final existing = _pendingMarkReadNarrows.firstWhereOrNull(
+        (t) => t.dbRowId == row.id
+          || (t.dbRowId == null
+              && t.narrow == narrow
+              && t.initialMaxMessageId == row.initialMaxMessageId));
+      final targetTask = existing ?? _PendingMarkReadNarrowTask(
+        narrow: narrow,
+        anchorId: row.anchorId,
+        maxMessageId: row.maxMessageId,
+        initialAnchorId: row.initialAnchorId,
+        initialMaxMessageId: row.initialMaxMessageId,
+        hasExplicitInitialBounds: true,
+        locallyMarkedIds: remainingRowLocalIds,
+        excludedIds: effectiveExcludedIds,
+        dbRowId: row.id,
+        insertEnqueued: true,
+      );
+      targetTask.locallyMarkedIds.addAll(remainingRowLocalIds);
+      targetTask.excludedIds.addAll(effectiveExcludedIds);
+      if (promotedFromUnsentRow.isNotEmpty) {
+        targetTask.pendingPromotionIds.addAll(promotedFromUnsentRow);
+        (tasksPendingPromotionTrim[targetTask] ??= []).addAll(promotedFromUnsentRow);
+      }
+      final Set<int>? restrictToUnreads =
+        (!fromFreshSnapshot && applySentOverlays
+          && (narrow is MentionsNarrow || narrow is StarredMessagesNarrow))
+          ? unreads.trackedUnreadMessageIds
+          : null;
+      _applyNarrowReadLocally(
+        narrow,
+        minExclusiveMessageId: row.initialAnchorId,
+        maxMessageId: row.initialMaxMessageId,
+        excludedMessageIds: targetTask.excludedIds,
+        restrictReturnMatchedIdsTo: restrictToUnreads,
+        persistCachedMessagesToDb: true,
+        includeAlreadyReadStoredMessages: restrictToUnreads != null && restrictToUnreads.isNotEmpty,
+        trackAffectedIdsOnTask: targetTask,
+      );
+      targetTask.locallyMarkedIds.removeAll(targetTask.excludedIds);
+      if (targetTask.locallyMarkedIds.isNotEmpty
+          && !targetTask.locallyMarkedIds.every(row.locallyMarkedIds.contains)) {
+        _enqueueUpdatePendingMarkReadNarrowLocallyMarkedIdsInDb(targetTask);
+      }
+      if (existing != null) {
+        existing.dbRowId ??= row.id;
+        existing.insertEnqueued = true;
+        if (row.anchorId != null
+            && (existing.anchorId == null || row.anchorId! > existing.anchorId!)) {
+          existing.anchorId = row.anchorId;
+        }
+        if (row.maxMessageId != null
+            && (existing.maxMessageId == null || row.maxMessageId! < existing.maxMessageId!)) {
+          existing.maxMessageId = row.maxMessageId;
+        }
+      } else {
+        _pendingMarkReadNarrows.add(targetTask);
+      }
+      anyWork = true;
+    }
+
+    if (obsoleteIdsToDelete.isNotEmpty) {
+      _enqueueDeletePendingMarkReadIdsFromDbIfNotQueued(obsoleteIdsToDelete);
+    }
+    if (promotedFromFreshSnapshot.isNotEmpty) {
+      stillUnread.removeWhere(promotedFromFreshSnapshot.contains);
+      final promotedList = promotedFromFreshSnapshot.toList()..sort();
+      _applyMessageIdsReadLocally(
+        promotedList,
+        persistCachedMessagesToDb: true,
+        persistPendingIdsToDb: true,
+        deleteNarrowRowIdsInSameTxn: narrowRowIdsToDeleteAfterPromotion,
+        removeLocallyMarkedIdsByNarrowRowId: trimmedLocalIdsByNarrowRowId,
+        clearPendingPromotionIdsByTask: tasksPendingPromotionTrim,
+        trackAsPromotionCommit: true,
+      );
+      _carriedOverUnreadIds.addAll(promotedList);
+      _markReadOnScrollQueue.addAll(promotedList);
+      anyWork = true;
+    } else if (narrowRowIdsToDeleteAfterPromotion.isNotEmpty) {
+      for (final rowId in narrowRowIdsToDeleteAfterPromotion) {
+        _enqueueDeletePendingMarkReadNarrowFromDb(rowId);
+      }
+    }
+    if (stillUnread.isNotEmpty) {
+      _applyMessageIdsReadLocally(
+        stillUnread,
+        persistCachedMessagesToDb: true,
+        persistPendingIdsToDb: false,
+      );
+      _carriedOverUnreadIds.addAll(stillUnread);
+      _markReadOnScrollQueue.addAll(stillUnread);
+      anyWork = true;
+    }
+
+    _pendingMarkReadRestored = true;
+    _liveStarredAddMaxEventIdById.clear();
+    _liveMentionAddMaxEventIdById.clear();
+    _liveMovesIntoScope.clear();
+
+    if (anyWork) {
+      _startMarkReadFlushLoop();
+    }
+  }
+
+  Narrow? _decodePersistedPendingNarrow(PersistedPendingMarkReadNarrow row) {
+    return switch (row.kind) {
+      'combined' => const CombinedFeedNarrow(),
+      'channel' when row.channelId != null => ChannelNarrow(row.channelId!),
+      'topic' when row.channelId != null && row.topic != null =>
+        TopicNarrow(row.channelId!, TopicName(row.topic!), with_: row.withMessageId),
+      'dm' when row.dmRecipientIds != null =>
+        DmNarrow.withUsers(row.dmRecipientIds!, selfUserId: selfUserId),
+      'mentions' => const MentionsNarrow(),
+      'starred' => const StarredMessagesNarrow(),
+      'search' when row.keyword != null => KeywordSearchNarrow(row.keyword!),
+      _ => null,
+    };
+  }
+
+  ({
+    String kind,
+    int? channelId,
+    String? topic,
+    int? withMessageId,
+    List<int>? dmRecipientIds,
+    String? keyword,
+  }) _encodePendingNarrow(Narrow narrow) {
+    return switch (narrow) {
+      CombinedFeedNarrow() => (
+        kind: 'combined',
+        channelId: null,
+        topic: null,
+        withMessageId: null,
+        dmRecipientIds: null,
+        keyword: null,
+      ),
+      ChannelNarrow(:final channelId) => (
+        kind: 'channel',
+        channelId: channelId,
+        topic: null,
+        withMessageId: null,
+        dmRecipientIds: null,
+        keyword: null,
+      ),
+      TopicNarrow(:final channelId, :final topic, :final with_) => (
+        kind: 'topic',
+        channelId: channelId,
+        topic: topic.apiName,
+        withMessageId: with_,
+        dmRecipientIds: null,
+        keyword: null,
+      ),
+      DmNarrow(:final allRecipientIds) => (
+        kind: 'dm',
+        channelId: null,
+        topic: null,
+        withMessageId: null,
+        dmRecipientIds: allRecipientIds,
+        keyword: null,
+      ),
+      MentionsNarrow() => (
+        kind: 'mentions',
+        channelId: null,
+        topic: null,
+        withMessageId: null,
+        dmRecipientIds: null,
+        keyword: null,
+      ),
+      StarredMessagesNarrow() => (
+        kind: 'starred',
+        channelId: null,
+        topic: null,
+        withMessageId: null,
+        dmRecipientIds: null,
+        keyword: null,
+      ),
+      KeywordSearchNarrow(:final keyword) => (
+        kind: 'search',
+        channelId: null,
+        topic: null,
+        withMessageId: null,
+        dmRecipientIds: null,
+        keyword: keyword,
+      ),
+    };
+  }
+
+  void _applyMessageIdsReadLocally(
+    List<int> idsToMark, {
+    required bool persistCachedMessagesToDb,
+    required bool persistPendingIdsToDb,
+    List<int> deleteNarrowRowIdsInSameTxn = const [],
+    Map<int, List<int>> removeLocallyMarkedIdsByNarrowRowId = const {},
+    Map<_PendingMarkReadNarrowTask, List<int>> clearPendingPromotionIdsByTask = const {},
+    bool trackAsPromotionCommit = false,
+  }) {
+    if (idsToMark.isEmpty) {
+      for (final entry in clearPendingPromotionIdsByTask.entries) {
+        entry.key.pendingPromotionIds.removeAll(entry.value);
+      }
+      for (final rowId in deleteNarrowRowIdsInSameTxn) {
+        _enqueueDeletePendingMarkReadNarrowFromDb(rowId);
+      }
+      for (final entry in removeLocallyMarkedIdsByNarrowRowId.entries) {
+        _enqueueRemoveLocallyMarkedIdsFromPendingNarrowsInDb(
+          entry.value,
+          rowId: entry.key,
+        );
+      }
+      return;
+    }
+    final capturedGenById = <int, int>{
+      for (final id in idsToMark) id: _bumpMarkReadIdGen(id),
+    };
+    final queuedCursor = persistPendingIdsToDb ? currentEventCursorInfo?.call() : null;
+    unreads.markMessagesAsReadLocally(idsToMark, recordForUnknownOldUnreads: true);
+
+    final effect = FlagEffect(
+      messageIds: idsToMark,
+      flag: MessageFlag.read,
+      add: true,
+    );
+    final willWriteCachedDb = persistCachedMessagesToDb && dbActive;
+    final willWritePendingDb = persistPendingIdsToDb && _canPersistPendingMarkRead;
+    final willDeleteNarrowRows =
+      deleteNarrowRowIdsInSameTxn.isNotEmpty && _canPersistPendingMarkRead;
+    final willTrimNarrowLocalIds =
+      (removeLocallyMarkedIdsByNarrowRowId.isNotEmpty
+          || clearPendingPromotionIdsByTask.isNotEmpty)
+      && _canPersistPendingMarkRead;
+    final seq = _raceBuffer.record(effect, needsDbCommit: willWriteCachedDb);
+
+    final updatedInMemory = <int>[];
+    for (final id in idsToMark) {
+      final message = messages[id];
+      if (message != null && !message.flags.contains(MessageFlag.read)) {
+        effect.applyToMessage(message);
+        updatedInMemory.add(id);
+      }
+    }
+    if (updatedInMemory.isNotEmpty) {
+      _notifyMessageListViews(updatedInMemory);
+    }
+
+    if (willWriteCachedDb || willWritePendingDb || willDeleteNarrowRows || willTrimNarrowLocalIds) {
+      final writer = _effectivePendingMarkReadWriter!;
+      final accountId = _effectivePendingMarkReadAccountId!;
+      final currentRealmUrl = realmUrl;
+      final currentUserId = selfUserId;
+      final narrowRowIdsCopy = deleteNarrowRowIdsInSameTxn.isEmpty
+        ? const <int>[]
+        : List<int>.of(deleteNarrowRowIdsInSameTxn);
+      final trimmedByRowIdCopy = removeLocallyMarkedIdsByNarrowRowId.isEmpty
+        ? const <int, List<int>>{}
+        : <int, List<int>>{
+            for (final entry in removeLocallyMarkedIdsByNarrowRowId.entries)
+              entry.key: List<int>.of(entry.value),
+          };
+      final pendingPromotionClearCopy = clearPendingPromotionIdsByTask.isEmpty
+        ? const <_PendingMarkReadNarrowTask, List<int>>{}
+        : <_PendingMarkReadNarrowTask, List<int>>{
+            for (final entry in clearPendingPromotionIdsByTask.entries)
+              entry.key: List<int>.of(entry.value),
+          };
+      void markPromotionIdsCommitted() {
+        for (final entry in pendingPromotionClearCopy.entries) {
+          entry.key.pendingPromotionIds.removeAll(entry.value);
+        }
+      }
+      List<int> computeIdsStillOwned() => [
+        for (final id in idsToMark)
+          if (_markReadIdGeneration[id] == capturedGenById[id]) id,
+      ];
+      Future<void> runPendingNarrowUpdatesInTxn(
+        MessageDatabase db,
+        List<int> idsStillRead,
+      ) async {
+        if (willWritePendingDb && idsStillRead.isNotEmpty) {
+          await db.insertPendingMarkReadIdsInTxn(
+            accountId,
+            idsStillRead,
+            realmUrl: currentRealmUrl,
+            userId: currentUserId,
+            queuedQueueId: queuedCursor?.queueId,
+            queuedAfterEventId: queuedCursor?.lastEventId,
+          );
+        }
+        final trimmedInTxn = <int, Set<int>>{
+          for (final entry in trimmedByRowIdCopy.entries)
+            entry.key: entry.value.toSet(),
+        };
+        for (final entry in pendingPromotionClearCopy.entries) {
+          if (entry.key.dbRowId case final rowId?) {
+            (trimmedInTxn[rowId] ??= {}).addAll(entry.value);
+          }
+        }
+        for (final entry in trimmedInTxn.entries) {
+          await db.removeLocallyMarkedIdsFromPendingNarrowsInTxn(
+            accountId,
+            entry.value,
+            rowId: entry.key,
+          );
+        }
+        for (final rowId in narrowRowIdsCopy) {
+          await db.deletePendingMarkReadNarrowInTxn(accountId, rowId);
+        }
+      }
+      void recordPromotionCommitFuture(Future<bool> commitFuture) {
+        final prevFuture = _pendingMarkReadPromotionCommitFuture;
+        _pendingMarkReadPromotionCommitFuture = prevFuture == null
+          ? commitFuture
+          : Future.wait<bool>([prevFuture, commitFuture])
+              .then((results) => results.every((ok) => ok));
+      }
+      if (willWriteCachedDb) {
+        final future = writer.enqueueWrite<bool>((db, {required removalOnly}) async {
+          await db.transaction(() async {
+            final idsStillRead = computeIdsStillOwned();
+            await runPendingNarrowUpdatesInTxn(db, idsStillRead);
+            if (!removalOnly && !_disposed && idsStillRead.isNotEmpty) {
+              await db.markStoredMessageIdsAsReadInTxn(accountId, idsStillRead);
+            }
+          });
+          markPromotionIdsCommitted();
+          return true;
+        }).then<bool>((committed) async {
+          if (committed == true) return true;
+          if ((willWritePendingDb || willDeleteNarrowRows || willTrimNarrowLocalIds)
+              && !_disposed) {
+            final auxCommitted = await writer.enqueueAuxiliary<bool>((db) async {
+              await db.transaction(() async {
+                final idsStillRead = computeIdsStillOwned();
+                await runPendingNarrowUpdatesInTxn(db, idsStillRead);
+              });
+              markPromotionIdsCommitted();
+              return true;
+            });
+            return auxCommitted == true;
+          }
+          return false;
+        }).whenComplete(() {
+          if (!_disposed) {
+            _raceBuffer.markCommitted([seq]);
+          }
+        });
+        if (trackAsPromotionCommit || willDeleteNarrowRows) {
+          recordPromotionCommitFuture(future);
+        } else {
+          unawaited(future);
+        }
+      } else {
+        final future = writer.enqueueAuxiliary<bool>((db) async {
+          await db.transaction(() async {
+            final idsStillRead = computeIdsStillOwned();
+            await runPendingNarrowUpdatesInTxn(db, idsStillRead);
+          });
+          markPromotionIdsCommitted();
+          return true;
+        }).then<bool>((committed) => committed == true);
+        if (trackAsPromotionCommit || willDeleteNarrowRows) {
+          recordPromotionCommitFuture(future);
+        } else {
+          unawaited(future);
+        }
+      }
+    } else {
+      for (final entry in clearPendingPromotionIdsByTask.entries) {
+        entry.key.pendingPromotionIds.removeAll(entry.value);
+      }
+    }
+  }
+
+  bool _taskHasPendingInBoundsDbMatch(
+    _PendingMarkReadNarrowTask task,
+    int id,
+    Message? m,
+  ) {
+    if (task.pendingDbMatchCount <= 0 || task.excludedIds.contains(id)) {
+      return false;
+    }
+    if ((task.initialAnchorId != null && id <= task.initialAnchorId!)
+        || (task.initialMaxMessageId != null && id > task.initialMaxMessageId!)) {
+      return false;
+    }
+    if (task.movedOutWhileDbMatchPending.contains(id)) return true;
+    if (m == null) return true;
+    return switch (task.narrow) {
+      CombinedFeedNarrow() => true,
+      ChannelNarrow()
+        || TopicNarrow()
+        || DmNarrow()
+        || MentionsNarrow()
+        || StarredMessagesNarrow() => task.narrow.containsMessage(m) == true,
+      KeywordSearchNarrow() => false,
+    };
+  }
+
+  bool _hasPendingInBoundsDbMatchForId(int id, Message? m) {
+    for (final task in _pendingMarkReadNarrows) {
+      if (!task.completed && _taskHasPendingInBoundsDbMatch(task, id, m)) {
+        return true;
+      }
+    }
+    for (final task in _recentlyCompletedMarkReadNarrows) {
+      if (_taskHasPendingInBoundsDbMatch(task, id, m)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _hasActiveLocalReadOverlayForId(int id, Message? m) {
+    if (m != null) return _hasActiveLocalReadOverlay(m);
+    if (_carriedOverUnreadIds.contains(id)
+        || _markReadOnScrollQueue.contains(id)
+        || _recentlyCompletedExplicitReadIds.contains(id)) {
+      return true;
+    }
+    for (final task in _pendingMarkReadNarrows) {
+      if (!task.completed
+          && !task.excludedIds.contains(id)
+          && task.locallyMarkedIds.contains(id)) {
+        return true;
+      }
+    }
+    for (final task in _recentlyCompletedMarkReadNarrows) {
+      if (!task.excludedIds.contains(id) && task.locallyMarkedIds.contains(id)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _hasActiveLocalReadOverlay(Message m) {
+    final id = m.id;
+    if (_carriedOverUnreadIds.contains(id)
+        || _markReadOnScrollQueue.contains(id)
+        || _recentlyCompletedExplicitReadIds.contains(id)) {
+      return true;
+    }
+    for (final task in _pendingMarkReadNarrows) {
+      if (task.completed) continue;
+      if (task.excludedIds.contains(id)) continue;
+      if (task.locallyMarkedIds.contains(id)) return true;
+      if ((task.initialAnchorId == null || id > task.initialAnchorId!)
+          && (task.initialMaxMessageId == null || id <= task.initialMaxMessageId!)) {
+        final matches = switch (task.narrow) {
+          CombinedFeedNarrow() => true,
+          ChannelNarrow()
+            || TopicNarrow()
+            || DmNarrow()
+            || MentionsNarrow()
+            || StarredMessagesNarrow() => task.narrow.containsMessage(m) == true,
+          KeywordSearchNarrow() => false,
+        };
+        if (matches) return true;
+      }
+    }
+    for (final task in _recentlyCompletedMarkReadNarrows) {
+      if (!task.excludedIds.contains(id) && task.locallyMarkedIds.contains(id)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  List<int> _matchingUnreadInMemoryMessageIds(
+    Narrow narrow, {
+    int? minExclusiveMessageId,
+    int? maxMessageId,
+    Set<int> excludedMessageIds = const {},
+  }) {
+    // KeywordSearchNarrow.apiEncode() sends [ApiNarrowSearch(keyword)] as a
+    // full-text query string without splitting search operators (such as
+    // `is:starred`), and PostgreSQL full-text stemming/stop-words cannot be
+    // predicted identically offline. Avoid optimistic local guessing for
+    // search narrows so local flags never diverge from what the server marks.
+    if (narrow is KeywordSearchNarrow) return const [];
+
+    bool withinBound(int id) =>
+      !excludedMessageIds.contains(id)
+      && (minExclusiveMessageId == null || id > minExclusiveMessageId)
+      && (maxMessageId == null || id <= maxMessageId);
+
+    final matchedIds = <int>[];
+    for (final message in messages.values) {
+      if (!withinBound(message.id)) continue;
+      if (message.flags.contains(MessageFlag.read)) continue;
+      final matches = switch (narrow) {
+        CombinedFeedNarrow() => true,
+        ChannelNarrow() || TopicNarrow() || DmNarrow() || MentionsNarrow() || StarredMessagesNarrow() =>
+          narrow.containsMessage(message) == true,
+        KeywordSearchNarrow() => false,
+      };
+      if (matches) {
+        matchedIds.add(message.id);
+      }
+    }
+    return matchedIds;
+  }
+
+  Set<int> _applyNarrowReadLocally(
+    Narrow narrow, {
+    int? minExclusiveMessageId,
+    int? maxMessageId,
+    Set<int> excludedMessageIds = const {},
+    Set<int>? restrictReturnMatchedIdsTo,
+    required bool persistCachedMessagesToDb,
+    bool includeAlreadyReadStoredMessages = false,
+    bool queueNewlyMarkedCachedIdsForSend = false,
+    _PendingMarkReadNarrowTask? pendingTaskToInsert,
+    bool queueAffectedIdsForSend = false,
+    _PendingMarkReadNarrowTask? trackAffectedIdsOnTask,
+  }) {
+    final startGenFence = _nextMarkReadIdGen;
+    final queuedCursor = (pendingTaskToInsert != null
+        || trackAffectedIdsOnTask != null
+        || queueAffectedIdsForSend
+        || queueNewlyMarkedCachedIdsForSend)
+      ? (trackAffectedIdsOnTask?.queuedCursorInfo ?? currentEventCursorInfo?.call())
+      : null;
+    if (pendingTaskToInsert != null && pendingTaskToInsert.queuedCursorInfo == null) {
+      pendingTaskToInsert.queuedCursorInfo = queuedCursor;
+    }
+    final removedFromUnreads = unreads.markNarrowAsReadLocally(
+      narrow,
+      minExclusiveMessageId: minExclusiveMessageId,
+      maxMessageId: maxMessageId,
+      excludedMessageIds: excludedMessageIds,
+    );
+    final matchedInRam = _matchingUnreadInMemoryMessageIds(
+      narrow,
+      minExclusiveMessageId: minExclusiveMessageId,
+      maxMessageId: maxMessageId,
+      excludedMessageIds: excludedMessageIds,
+    );
+    final starredKnownUnreads = <int>[
+      if (narrow is StarredMessagesNarrow)
+        for (final id in starredMessages)
+          if (!excludedMessageIds.contains(id)
+              && (minExclusiveMessageId == null || id > minExclusiveMessageId)
+              && (maxMessageId == null || id <= maxMessageId)
+              && (unreads.isUnread(id) ?? false))
+            id,
+    ];
+    if (matchedInRam.isNotEmpty || starredKnownUnreads.isNotEmpty) {
+      unreads.markMessagesAsReadLocally([...matchedInRam, ...starredKnownUnreads]);
+    }
+    final affectedIds = <int>{
+      ...removedFromUnreads,
+      ...matchedInRam,
+      ...starredKnownUnreads,
+    };
+    final capturedAffectedGen = <int, int>{
+      for (final id in affectedIds) id: _bumpMarkReadIdGen(id),
+    };
+    trackAffectedIdsOnTask?.locallyMarkedIds.addAll(affectedIds);
+    final List<int>? pendingIdsToInsert = queueAffectedIdsForSend && affectedIds.isNotEmpty
+      ? (affectedIds.toList()..sort())
+      : null;
+    if (pendingIdsToInsert != null) {
+      _carriedOverUnreadIds.addAll(pendingIdsToInsert);
+      _markReadOnScrollQueue.addAll(pendingIdsToInsert);
+    }
+
+    final MessageEffect? effect = affectedIds.isNotEmpty
+      ? FlagEffect(
+          messageIds: affectedIds.toList(),
+          flag: MessageFlag.read,
+          add: true,
+        )
+      : null;
+
+    final bool canUpdateNarrowInSql = narrow is! KeywordSearchNarrow;
+    final bool willWriteCachedDb = persistCachedMessagesToDb && dbActive
+      && (canUpdateNarrowInSql || affectedIds.isNotEmpty);
+    final bool willWritePendingNarrow =
+      pendingTaskToInsert != null
+      && !pendingTaskToInsert.insertEnqueued
+      && _canPersistPendingMarkRead;
+    if (willWritePendingNarrow) {
+      pendingTaskToInsert.insertEnqueued = true;
+    }
+    final bool willWritePendingIds = pendingIdsToInsert != null
+      && pendingIdsToInsert.isNotEmpty
+      && _canPersistPendingMarkRead;
+    final int? seq = effect != null
+      ? _raceBuffer.record(effect, needsDbCommit: willWriteCachedDb)
+      : null;
+
+    if (matchedInRam.isNotEmpty) {
+      for (final id in matchedInRam) {
+        final m = messages[id];
+        if (m != null && !m.flags.contains(MessageFlag.read)) {
+          m.flags = [...m.flags, MessageFlag.read];
+        }
+      }
+      _notifyMessageListViews(matchedInRam);
+    }
+
+    if (willWriteCachedDb || willWritePendingNarrow || willWritePendingIds) {
+      final writer = _effectivePendingMarkReadWriter!;
+      final accountId = _effectivePendingMarkReadAccountId!;
+      final currentRealmUrl = realmUrl;
+      final currentUserId = selfUserId;
+      final idsList = affectedIds.toList();
+      final encodedNarrow = pendingTaskToInsert != null
+        ? _encodePendingNarrow(pendingTaskToInsert.narrow)
+        : null;
+
+      bool isIdStillEligible(int id) {
+        final expectedGen = capturedAffectedGen[id];
+        if (expectedGen != null) {
+          return _markReadIdGeneration[id] == expectedGen;
+        }
+        final curGen = _markReadIdGeneration[id];
+        return curGen == null || curGen <= startGenFence;
+      }
+
+      Future<({List<int> dbMatchedIds, Map<int, int> queuedGenById})> runDbUpdates(
+        MessageDatabase db, {
+        required bool skipCachedMessages,
+      }) {
+        return db.transaction<({List<int> dbMatchedIds, Map<int, int> queuedGenById})>(() async {
+          if (willWritePendingIds) {
+            final ownedPendingIds = [
+              for (final id in pendingIdsToInsert)
+                if (_markReadIdGeneration[id] == capturedAffectedGen[id]) id,
+            ];
+            if (ownedPendingIds.isNotEmpty) {
+              await db.insertPendingMarkReadIdsInTxn(
+                accountId,
+                ownedPendingIds,
+                realmUrl: currentRealmUrl,
+                userId: currentUserId,
+                queuedQueueId: queuedCursor?.queueId,
+                queuedAfterEventId: queuedCursor?.lastEventId,
+              );
+            }
+          }
+          if (willWritePendingNarrow && pendingTaskToInsert.dbRowId == null) {
+            final taskCursor = pendingTaskToInsert.queuedCursorInfo;
+            final currentLocallyMarked = pendingTaskToInsert.persistedLocallyMarkedIdsSnapshot();
+            final currentExcluded = pendingTaskToInsert.excludedIds.isEmpty
+              ? null
+              : (pendingTaskToInsert.excludedIds.toList()..sort());
+            if (!pendingTaskToInsert.completed) {
+              final rowId = await db.insertPendingMarkReadNarrowInTxn(
+                accountId,
+                realmUrl: currentRealmUrl,
+                userId: currentUserId,
+                kind: encodedNarrow!.kind,
+                channelId: encodedNarrow.channelId,
+                topic: encodedNarrow.topic,
+                withMessageId: encodedNarrow.withMessageId,
+                dmRecipientIds: encodedNarrow.dmRecipientIds,
+                keyword: encodedNarrow.keyword,
+                anchorId: pendingTaskToInsert.anchorId,
+                maxMessageId: pendingTaskToInsert.maxMessageId,
+                initialAnchorId: pendingTaskToInsert.initialAnchorId,
+                initialMaxMessageId: pendingTaskToInsert.initialMaxMessageId,
+                hasExplicitInitialBounds: true,
+                locallyMarkedIds: currentLocallyMarked,
+                excludedIds: currentExcluded,
+                queuedQueueId: taskCursor?.queueId,
+                queuedAfterEventId: taskCursor?.lastEventId,
+              );
+              pendingTaskToInsert.dbRowId = rowId;
+              if (pendingTaskToInsert.completed) {
+                final bridgeInfo = pendingTaskToInsert.sentBridgeInfo;
+                if (bridgeInfo != null) {
+                  await db.markPendingMarkReadNarrowSentInTxn(
+                    accountId,
+                    rowId,
+                    queueId: bridgeInfo.queueId,
+                    sentAfterEventId: bridgeInfo.lastEventId,
+                  );
+                } else {
+                  await db.deletePendingMarkReadNarrowInTxn(accountId, rowId);
+                }
+              } else {
+                await db.updatePendingMarkReadNarrowProgressInTxn(
+                  accountId,
+                  rowId: rowId,
+                  anchorId: pendingTaskToInsert.anchorId,
+                  maxMessageId: pendingTaskToInsert.maxMessageId,
+                );
+              }
+            } else if (pendingTaskToInsert.sentBridgeInfo case final bridgeInfo?) {
+              // Task completed over HTTP while its initial SQLite insert was
+              // still queued: insert the sent-overlay bridge row directly!
+              final rowId = await db.insertPendingMarkReadNarrowInTxn(
+                accountId,
+                realmUrl: currentRealmUrl,
+                userId: currentUserId,
+                kind: encodedNarrow!.kind,
+                channelId: encodedNarrow.channelId,
+                topic: encodedNarrow.topic,
+                withMessageId: encodedNarrow.withMessageId,
+                dmRecipientIds: encodedNarrow.dmRecipientIds,
+                keyword: encodedNarrow.keyword,
+                anchorId: pendingTaskToInsert.anchorId,
+                maxMessageId: pendingTaskToInsert.maxMessageId,
+                initialAnchorId: pendingTaskToInsert.initialAnchorId,
+                initialMaxMessageId: pendingTaskToInsert.initialMaxMessageId,
+                hasExplicitInitialBounds: true,
+                locallyMarkedIds: currentLocallyMarked,
+                excludedIds: currentExcluded,
+                queuedQueueId: taskCursor?.queueId,
+                queuedAfterEventId: taskCursor?.lastEventId,
+              );
+              pendingTaskToInsert.dbRowId = rowId;
+              await db.markPendingMarkReadNarrowSentInTxn(
+                accountId,
+                rowId,
+                queueId: bridgeInfo.queueId,
+                sentAfterEventId: bridgeInfo.lastEventId,
+              );
+            }
+          }
+          if (willWriteCachedDb && !skipCachedMessages && !_disposed) {
+            final effectiveExcluded = <int>{
+              ...excludedMessageIds,
+              if (pendingTaskToInsert != null) ...pendingTaskToInsert.excludedIds,
+              for (final entry in _markReadIdGeneration.entries)
+                if (entry.value > startGenFence && capturedAffectedGen[entry.key] != entry.value)
+                  entry.key,
+            };
+            // Return newly marked unread IDs from SQLite when queuing mutable
+            // narrow IDs, reconciling mentions/starred items in `Unreads`, or
+            // tracking affected IDs for move-out promotion.
+            final bool needMatchedIds =
+              queueNewlyMarkedCachedIdsForSend
+              || trackAffectedIdsOnTask != null
+              || narrow is MentionsNarrow
+              || narrow is StarredMessagesNarrow;
+            final List<int> dbMatchedIds;
+            switch (narrow) {
+              case CombinedFeedNarrow():
+                dbMatchedIds = await db.markStoredNarrowAsReadInTxn(
+                  accountId,
+                  minExclusiveMessageId: minExclusiveMessageId,
+                  maxMessageId: maxMessageId,
+                  excludedMessageIds: effectiveExcluded,
+                  includeAlreadyRead: includeAlreadyReadStoredMessages,
+                  returnMatchedIds: needMatchedIds,
+                );
+              case ChannelNarrow(:final channelId):
+                dbMatchedIds = await db.markStoredNarrowAsReadInTxn(
+                  accountId,
+                  channelId: channelId,
+                  minExclusiveMessageId: minExclusiveMessageId,
+                  maxMessageId: maxMessageId,
+                  excludedMessageIds: effectiveExcluded,
+                  includeAlreadyRead: includeAlreadyReadStoredMessages,
+                  returnMatchedIds: needMatchedIds,
+                );
+              case TopicNarrow(:final channelId, :final topic):
+                dbMatchedIds = await db.markStoredNarrowAsReadInTxn(
+                  accountId,
+                  channelId: channelId,
+                  topicKey: serverTopicFold(topic.apiName),
+                  minExclusiveMessageId: minExclusiveMessageId,
+                  maxMessageId: maxMessageId,
+                  excludedMessageIds: effectiveExcluded,
+                  includeAlreadyRead: includeAlreadyReadStoredMessages,
+                  returnMatchedIds: needMatchedIds,
+                );
+              case DmNarrow(:final allRecipientIds):
+                dbMatchedIds = await db.markStoredNarrowAsReadInTxn(
+                  accountId,
+                  dmKey: StoredMessageCodec.dmKeyFromRecipientIds(allRecipientIds),
+                  minExclusiveMessageId: minExclusiveMessageId,
+                  maxMessageId: maxMessageId,
+                  excludedMessageIds: effectiveExcluded,
+                  includeAlreadyRead: includeAlreadyReadStoredMessages,
+                  returnMatchedIds: needMatchedIds,
+                );
+              case MentionsNarrow():
+                dbMatchedIds = await db.markStoredNarrowAsReadInTxn(
+                  accountId,
+                  anyFlagsMask: StoredMessageFlags.mentioned
+                    | StoredMessageFlags.streamWildcardMentioned
+                    | StoredMessageFlags.topicWildcardMentioned,
+                  minExclusiveMessageId: minExclusiveMessageId,
+                  maxMessageId: maxMessageId,
+                  excludedMessageIds: effectiveExcluded,
+                  candidateReturnIds: restrictReturnMatchedIdsTo,
+                  includeAlreadyRead: includeAlreadyReadStoredMessages,
+                  returnMatchedIds: needMatchedIds,
+                );
+              case StarredMessagesNarrow():
+                dbMatchedIds = await db.markStoredNarrowAsReadInTxn(
+                  accountId,
+                  requiredFlagsMask: StoredMessageFlags.starred,
+                  minExclusiveMessageId: minExclusiveMessageId,
+                  maxMessageId: maxMessageId,
+                  excludedMessageIds: effectiveExcluded,
+                  candidateReturnIds: restrictReturnMatchedIdsTo,
+                  includeAlreadyRead: includeAlreadyReadStoredMessages,
+                  returnMatchedIds: needMatchedIds,
+                );
+              case KeywordSearchNarrow():
+                final ownedIdsList = [
+                  for (final id in idsList)
+                    if (isIdStillEligible(id)) id,
+                ];
+                if (ownedIdsList.isNotEmpty) {
+                  await db.markStoredMessageIdsAsReadInTxn(accountId, ownedIdsList);
+                }
+                dbMatchedIds = const [];
+            }
+            final queuedGenById = <int, int>{};
+            if (!_disposed && dbMatchedIds.isNotEmpty) {
+              final immediateEligible = [
+                for (final id in dbMatchedIds)
+                  if (isIdStillEligible(id)) id,
+              ];
+              if (immediateEligible.isNotEmpty) {
+                unreads.markMessagesAsReadLocally(
+                  immediateEligible,
+                  recordForUnknownOldUnreads: true,
+                );
+                final movedDuringLookup = <int>[];
+                var hasToKeepOnTask = false;
+                if (trackAffectedIdsOnTask != null) {
+                  final pendingMoves = trackAffectedIdsOnTask.movedOutWhileDbMatchPending;
+                  final toKeepOnTask = <int>[];
+                  for (final id in immediateEligible) {
+                    if (pendingMoves.contains(id)) {
+                      movedDuringLookup.add(id);
+                    } else {
+                      toKeepOnTask.add(id);
+                    }
+                  }
+                  if (toKeepOnTask.isNotEmpty) {
+                    hasToKeepOnTask = true;
+                    trackAffectedIdsOnTask.locallyMarkedIds.addAll(toKeepOnTask);
+                  }
+                }
+                final idsToQueue = queueNewlyMarkedCachedIdsForSend
+                  ? immediateEligible
+                  : movedDuringLookup;
+                for (final id in idsToQueue) {
+                  queuedGenById[id] = _bumpMarkReadIdGen(id);
+                }
+                if (hasToKeepOnTask) {
+                  if (trackAffectedIdsOnTask!.dbRowId case final rowId?) {
+                    await db.updatePendingMarkReadNarrowLocallyMarkedIdsInTxn(
+                      accountId,
+                      rowId: rowId,
+                      locallyMarkedIds: trackAffectedIdsOnTask.persistedLocallyMarkedIdsSet,
+                    );
+                  }
+                }
+                if (_canPersistPendingMarkRead && idsToQueue.isNotEmpty) {
+                  final stillOwnedToPersist = [
+                    for (final id in idsToQueue)
+                      if (_markReadIdGeneration[id] == queuedGenById[id]) id,
+                  ];
+                  if (stillOwnedToPersist.isNotEmpty) {
+                    await db.insertPendingMarkReadIdsInTxn(
+                      accountId,
+                      stillOwnedToPersist,
+                      realmUrl: currentRealmUrl,
+                      userId: currentUserId,
+                      queuedQueueId: queuedCursor?.queueId,
+                      queuedAfterEventId: queuedCursor?.lastEventId,
+                    );
+                  }
+                }
+              }
+            }
+            return (dbMatchedIds: dbMatchedIds, queuedGenById: queuedGenById);
+          }
+          return (dbMatchedIds: const <int>[], queuedGenById: const <int, int>{});
+        });
+      }
+
+      void reconcileNewlyMarkedCachedIds(
+        ({List<int> dbMatchedIds, Map<int, int> queuedGenById})? dbResult,
+      ) {
+        if (_disposed || dbResult == null || dbResult.dbMatchedIds.isEmpty) {
+          return;
+        }
+        final eligibleIds = <int>[];
+        for (final id in dbResult.dbMatchedIds) {
+          final qGen = dbResult.queuedGenById[id];
+          final stillOwned = qGen != null
+            ? _markReadIdGeneration[id] == qGen
+            : isIdStillEligible(id);
+          if (stillOwned) {
+            eligibleIds.add(id);
+          }
+        }
+        if (eligibleIds.isEmpty) return;
+
+        // Cached-only SQLite matches (e.g. muted wildcard mentions evicted from
+        // RAM and omitted from UnreadMessagesSnapshot.mentions) can still be
+        // present in Unreads topic/DM maps, or may have been loaded into
+        // `messages` RAM while this DB write was queued in FIFO; update both!
+        unreads.markMessagesAsReadLocally(
+          eligibleIds,
+          recordForUnknownOldUnreads: true,
+        );
+        final updatedRam = <int>[];
+        for (final id in eligibleIds) {
+          final m = messages[id];
+          if (m != null && !m.flags.contains(MessageFlag.read)) {
+            m.flags = [...m.flags, MessageFlag.read];
+            updatedRam.add(id);
+          }
+        }
+        if (updatedRam.isNotEmpty) {
+          _notifyMessageListViews(updatedRam);
+        }
+        final recSeq = _raceBuffer.record(
+          FlagEffect(
+            messageIds: eligibleIds,
+            flag: MessageFlag.read,
+            add: true,
+          ),
+          needsDbCommit: false,
+        );
+        _raceBuffer.markCommitted([recSeq]);
+        final movedBeforeReconcile = <int>[];
+        final queuedInLookupToSend = <int>[];
+        final trackedIdsToKeep = <int>[];
+        final pendingMoves = trackAffectedIdsOnTask?.movedOutWhileDbMatchPending;
+        for (final id in eligibleIds) {
+          if (dbResult.queuedGenById.containsKey(id)) {
+            queuedInLookupToSend.add(id);
+            if (pendingMoves == null || !pendingMoves.contains(id)) {
+              trackedIdsToKeep.add(id);
+            }
+          } else if (pendingMoves != null && pendingMoves.contains(id)) {
+            movedBeforeReconcile.add(id);
+          } else {
+            trackedIdsToKeep.add(id);
+          }
+        }
+        if (trackAffectedIdsOnTask != null && trackedIdsToKeep.isNotEmpty) {
+          trackAffectedIdsOnTask.locallyMarkedIds.addAll(trackedIdsToKeep);
+          _enqueueUpdatePendingMarkReadNarrowLocallyMarkedIdsInDb(trackAffectedIdsOnTask);
+        }
+        if (movedBeforeReconcile.isNotEmpty) {
+          movedBeforeReconcile.sort();
+          _applyMessageIdsReadLocally(
+            movedBeforeReconcile,
+            persistCachedMessagesToDb: true,
+            persistPendingIdsToDb: true,
+          );
+          _carriedOverUnreadIds.addAll(movedBeforeReconcile);
+          _markReadOnScrollQueue.addAll(movedBeforeReconcile);
+          _startMarkReadFlushLoop();
+        }
+        if (queuedInLookupToSend.isNotEmpty) {
+          _carriedOverUnreadIds.addAll(queuedInLookupToSend);
+          _markReadOnScrollQueue.addAll(queuedInLookupToSend);
+          _startMarkReadFlushLoop();
+        }
+      }
+
+      if (willWriteCachedDb) {
+        if (trackAffectedIdsOnTask != null) {
+          trackAffectedIdsOnTask.pendingDbMatchCount++;
+        }
+        unawaited(writer.enqueueWrite<({List<int> dbMatchedIds, Map<int, int> queuedGenById})>((db, {required removalOnly}) {
+          return runDbUpdates(db, skipCachedMessages: removalOnly);
+        }).then((dbResult) {
+          reconcileNewlyMarkedCachedIds(dbResult);
+        }).whenComplete(() {
+          if (trackAffectedIdsOnTask != null) {
+            trackAffectedIdsOnTask.pendingDbMatchCount--;
+            if (trackAffectedIdsOnTask.pendingDbMatchCount == 0) {
+              trackAffectedIdsOnTask.movedOutWhileDbMatchPending.clear();
+              if (!_disposed && trackAffectedIdsOnTask.locallyMarkedIds.isEmpty) {
+                _recentlyCompletedMarkReadNarrows.removeWhere(
+                  (t) => identical(t, trackAffectedIdsOnTask));
+              }
+            }
+          }
+          if (!_disposed && seq != null) {
+            _raceBuffer.markCommitted([seq]);
+          }
+        }));
+      } else {
+        unawaited(writer.enqueueAuxiliary<({List<int> dbMatchedIds, Map<int, int> queuedGenById})>((db) {
+          return runDbUpdates(db, skipCachedMessages: true);
+        }));
+      }
+    }
+
+    return affectedIds;
+  }
+
+  void _enqueueCompletePendingMarkReadIdsInDb(
+    List<int> ids, {
+    required bool retainAsSentOverlay,
+  }) {
+    if (ids.isEmpty || !_canPersistPendingMarkRead) return;
+    final writer = _effectivePendingMarkReadWriter!;
+    final accountId = _effectivePendingMarkReadAccountId!;
+    final bridgeInfo = retainAsSentOverlay ? persistedEventBridgeInfo?.call() : null;
+    unawaited(writer.enqueueAuxiliary<void>((db) async {
+      await db.transaction(() async {
+        if (bridgeInfo != null) {
+          await db.markPendingMarkReadIdsSentInTxn(
+            accountId,
+            ids,
+            queueId: bridgeInfo.queueId,
+            sentAfterEventId: bridgeInfo.lastEventId,
+          );
+        } else {
+          await db.deletePendingMarkReadIdsInTxn(accountId, ids);
+        }
+      });
+    }));
+  }
+
+  void _enqueueDeletePendingMarkReadIdsFromDbIfNotQueued(
+    List<int> ids, {
+    bool alsoAppendExcludedToNarrows = false,
+    String? removeEventQueueId,
+    int? removeEventId,
+  }) {
+    if (ids.isEmpty || !_canPersistPendingMarkRead) return;
+    final writer = _effectivePendingMarkReadWriter!;
+    final accountId = _effectivePendingMarkReadAccountId!;
+    unawaited(writer.enqueueAuxiliary<void>((db) async {
+      await db.transaction(() async {
+        final idsNotRequeued = [
+          for (final id in ids)
+            if (!_markReadOnScrollQueue.contains(id)) id,
+        ];
+        if (idsNotRequeued.isNotEmpty) {
+          await db.deletePendingMarkReadIdsInTxn(accountId, idsNotRequeued);
+        }
+        if (alsoAppendExcludedToNarrows) {
+          await db.appendExcludedIdsToPendingNarrowsInTxn(
+            accountId,
+            ids,
+            queueId: removeEventQueueId,
+            maxEventId: removeEventId,
+          );
+          await db.removeLocallyMarkedIdsFromPendingNarrowsInTxn(accountId, ids);
+        }
+      });
+    }));
+  }
+
+  void _enqueueAppendExcludedIdsToPendingNarrowsInDb(
+    Iterable<int> excludedIds, {
+    int? rowId,
+    String? queueId,
+    int? maxEventId,
+  }) {
+    final list = excludedIds.toList();
+    if (list.isEmpty || !_canPersistPendingMarkRead) return;
+    final writer = _effectivePendingMarkReadWriter!;
+    final accountId = _effectivePendingMarkReadAccountId!;
+    unawaited(writer.enqueueAuxiliary<void>((db) async {
+      await db.transaction(() => db.appendExcludedIdsToPendingNarrowsInTxn(
+        accountId,
+        list,
+        rowId: rowId,
+        queueId: queueId,
+        maxEventId: maxEventId,
+      ));
+    }));
+  }
+
+  void _enqueueUpdatePendingMarkReadNarrowLocallyMarkedIdsInDb(_PendingMarkReadNarrowTask task) {
+    if (!_canPersistPendingMarkRead) return;
+    final writer = _effectivePendingMarkReadWriter!;
+    final accountId = _effectivePendingMarkReadAccountId!;
+    unawaited(writer.enqueueAuxiliary<void>((db) async {
+      final rowId = task.dbRowId;
+      if (rowId == null) return;
+      final idsSnapshot = task.persistedLocallyMarkedIdsSet.toList();
+      await db.transaction(() => db.updatePendingMarkReadNarrowLocallyMarkedIdsInTxn(
+        accountId,
+        rowId: rowId,
+        locallyMarkedIds: idsSnapshot,
+      ));
+    }));
+  }
+
+  void _enqueueRemoveLocallyMarkedIdsFromPendingNarrowsInDb(
+    Iterable<int> ids, {
+    int? rowId,
+    bool clearAll = false,
+  }) {
+    if (!_canPersistPendingMarkRead) return;
+    final list = ids.toList();
+    if (!clearAll && list.isEmpty) return;
+    final writer = _effectivePendingMarkReadWriter!;
+    final accountId = _effectivePendingMarkReadAccountId!;
+    unawaited(writer.enqueueAuxiliary<void>((db) async {
+      await db.transaction(() async {
+        if (clearAll) {
+          await db.clearAllLocallyMarkedIdsFromPendingNarrowsInTxn(accountId);
+        } else {
+          await db.removeLocallyMarkedIdsFromPendingNarrowsInTxn(
+            accountId,
+            list,
+            rowId: rowId,
+          );
+        }
+      });
+    }));
+  }
+
+  void _enqueueInsertPendingMarkReadNarrowToDb(_PendingMarkReadNarrowTask task) {
+    if (!_canPersistPendingMarkRead || task.insertEnqueued) return;
+    task.insertEnqueued = true;
+    task.queuedCursorInfo ??= currentEventCursorInfo?.call();
+    final writer = _effectivePendingMarkReadWriter!;
+    final accountId = _effectivePendingMarkReadAccountId!;
+    final currentRealmUrl = realmUrl;
+    final currentUserId = selfUserId;
+    final encoded = _encodePendingNarrow(task.narrow);
+    unawaited(writer.enqueueAuxiliary<void>((db) async {
+      if (task.dbRowId != null) return;
+      if (task.completed && task.sentBridgeInfo == null) return;
+      await db.transaction(() async {
+        if (task.dbRowId != null) return;
+        if (task.completed && task.sentBridgeInfo == null) return;
+        final currentLocallyMarked = task.persistedLocallyMarkedIdsSnapshot();
+        final currentExcluded = task.excludedIds.isEmpty
+          ? null
+          : (task.excludedIds.toList()..sort());
+        final rowId = await db.insertPendingMarkReadNarrowInTxn(
+          accountId,
+          realmUrl: currentRealmUrl,
+          userId: currentUserId,
+          kind: encoded.kind,
+          channelId: encoded.channelId,
+          topic: encoded.topic,
+          withMessageId: encoded.withMessageId,
+          dmRecipientIds: encoded.dmRecipientIds,
+          keyword: encoded.keyword,
+          anchorId: task.anchorId,
+          maxMessageId: task.maxMessageId,
+          initialAnchorId: task.initialAnchorId,
+          initialMaxMessageId: task.initialMaxMessageId,
+          hasExplicitInitialBounds: true,
+          locallyMarkedIds: currentLocallyMarked,
+          excludedIds: currentExcluded,
+          queuedQueueId: task.queuedCursorInfo?.queueId,
+          queuedAfterEventId: task.queuedCursorInfo?.lastEventId,
+        );
+        task.dbRowId = rowId;
+        if (task.completed) {
+          final bridgeInfo = task.sentBridgeInfo;
+          if (bridgeInfo != null) {
+            await db.markPendingMarkReadNarrowSentInTxn(
+              accountId,
+              rowId,
+              queueId: bridgeInfo.queueId,
+              sentAfterEventId: bridgeInfo.lastEventId,
+            );
+          } else {
+            await db.deletePendingMarkReadNarrowInTxn(accountId, rowId);
+          }
+        } else {
+          await db.updatePendingMarkReadNarrowProgressInTxn(
+            accountId,
+            rowId: rowId,
+            anchorId: task.anchorId,
+            maxMessageId: task.maxMessageId,
+          );
+        }
+      });
+    }));
+  }
+
+  void _enqueueUpdatePendingMarkReadNarrowProgressInDb(_PendingMarkReadNarrowTask task) {
+    final rowId = task.dbRowId;
+    if (rowId == null || !_canPersistPendingMarkRead) return;
+    final anchorId = task.anchorId;
+    final maxMessageId = task.maxMessageId;
+    final writer = _effectivePendingMarkReadWriter!;
+    final accountId = _effectivePendingMarkReadAccountId!;
+    unawaited(writer.enqueueAuxiliary<void>((db) async {
+      if (task.completed) return;
+      await db.transaction(() => db.updatePendingMarkReadNarrowProgressInTxn(
+        accountId,
+        rowId: rowId,
+        anchorId: anchorId,
+        maxMessageId: maxMessageId,
+      ));
+    }));
+  }
+
+  void _enqueueCompletePendingMarkReadNarrowInDb(
+    _PendingMarkReadNarrowTask task, {
+    required bool retainAsSentOverlay,
+  }) {
+    final bridgeInfo = retainAsSentOverlay ? persistedEventBridgeInfo?.call() : null;
+    task.sentBridgeInfo = bridgeInfo;
+    final rowId = task.dbRowId;
+    if (rowId == null || !_canPersistPendingMarkRead) return;
+    final writer = _effectivePendingMarkReadWriter!;
+    final accountId = _effectivePendingMarkReadAccountId!;
+    unawaited(writer.enqueueAuxiliary<void>((db) async {
+      await db.transaction(() async {
+        if (bridgeInfo != null) {
+          await db.markPendingMarkReadNarrowSentInTxn(
+            accountId,
+            rowId,
+            queueId: bridgeInfo.queueId,
+            sentAfterEventId: bridgeInfo.lastEventId,
+          );
+        } else {
+          await db.deletePendingMarkReadNarrowInTxn(accountId, rowId);
+        }
+      });
+    }));
+  }
+
+  void _enqueueDeletePendingMarkReadNarrowFromDb(int? rowId) {
+    if (rowId == null || !_canPersistPendingMarkRead) return;
+    final writer = _effectivePendingMarkReadWriter!;
+    final accountId = _effectivePendingMarkReadAccountId!;
+    unawaited(writer.enqueueAuxiliary<void>((db) async {
+      await db.transaction(() => db.deletePendingMarkReadNarrowInTxn(accountId, rowId));
+    }));
+  }
+
+  void _handlePermanentMarkReadRejection() {
+    reportErrorToUserBriefly(
+      GlobalLocalizations.zulipLocalizations.errorMarkAsReadFailedTitle,
+    );
+    onPermanentMarkReadRejection?.call();
+  }
+
+  int? _currentMaxMessageIdBound() {
+    var maxId = math.max(_knownMaxMessageId, unreads.maxUnreadMessageId);
+    for (final id in messages.keys) {
+      if (id > maxId) maxId = id;
+    }
+    if (maxId > 0) return maxId;
+    // Zulip's `/register` returns `max_message_id == -1` (or `0`) when the user
+    // has never received any messages in the realm, so bound `0` is an exact
+    // empty upper cutoff (preventing queued narrows from ever marking future
+    // messages read). Only return `null` when `initialSnapshot.maxMessageId`
+    // was itself omitted (`null`) and no messages/unreads are known yet.
+    return _initialSnapshotMaxMessageId != null ? 0 : null;
+  }
+
+  bool _narrowHasCompleteUnreadIdsInUnreads(Narrow narrow) {
+    if (unreads.oldUnreadsMissing) return false;
+    return switch (narrow) {
+      CombinedFeedNarrow()
+        || ChannelNarrow()
+        || TopicNarrow()
+        || DmNarrow() => true,
+      // MentionsNarrow can miss muted wildcard mentions in UnreadsSnapshot;
+      // StarredMessagesNarrow and KeywordSearchNarrow aren't tracked in Unreads.
+      MentionsNarrow()
+        || StarredMessagesNarrow()
+        || KeywordSearchNarrow() => false,
+    };
+  }
+
+  @override
+  void markNarrowAsReadAndQueue(
+    Narrow narrow, {
+    int? anchorId,
+    int? maxMessageId,
+  }) {
+    assert(!_disposed);
+    final effectiveBound = maxMessageId ?? _currentMaxMessageIdBound();
+    final completeInUnreads =
+      anchorId == null && _narrowHasCompleteUnreadIdsInUnreads(narrow);
+
+    if (completeInUnreads) {
+      final previewIds = <int>{
+        ...unreads.markNarrowAsReadLocally(
+          narrow,
+          maxMessageId: effectiveBound,
+        ),
+        ..._matchingUnreadInMemoryMessageIds(
+          narrow,
+          maxMessageId: effectiveBound,
+        ),
+      };
+      if (previewIds.isEmpty) return;
+      final sortedIds = previewIds.toList()..sort();
+      _applyMessageIdsReadLocally(
+        sortedIds,
+        persistCachedMessagesToDb: true,
+        persistPendingIdsToDb: true,
+      );
+      _carriedOverUnreadIds.addAll(sortedIds);
+      _markReadOnScrollQueue.addAll(sortedIds);
+      _startMarkReadFlushLoop();
+      return;
+    }
+
+    // When queuing a mutable narrow (`MentionsNarrow` or `StarredMessagesNarrow`),
+    // also persist and enqueue any locally known matching message IDs into the
+    // explicit-ID queue so that if narrow membership changes on another device
+    // before reconnect (e.g. a message is unstarred while offline), every
+    // message marked read locally is still marked read on the server.
+    // For topic/channel narrows, locally marked IDs are recorded on `task` and
+    // promoted to the explicit-ID queue only if an `UpdateMessageEvent` moves
+    // them out of the narrow while the narrow task is still pending.
+    final bool queueMutableNarrowIds =
+      narrow is MentionsNarrow || narrow is StarredMessagesNarrow;
+
+    final task = _PendingMarkReadNarrowTask(
+      narrow: narrow,
+      anchorId: anchorId,
+      maxMessageId: effectiveBound,
+      initialAnchorId: anchorId,
+      initialMaxMessageId: effectiveBound,
+      hasExplicitInitialBounds: true,
+    );
+    _applyNarrowReadLocally(
+      narrow,
+      minExclusiveMessageId: anchorId,
+      maxMessageId: effectiveBound,
+      persistCachedMessagesToDb: true,
+      queueNewlyMarkedCachedIdsForSend: queueMutableNarrowIds,
+      pendingTaskToInsert: task,
+      queueAffectedIdsForSend: queueMutableNarrowIds,
+      trackAffectedIdsOnTask: task,
+    );
+    _pendingMarkReadNarrows.add(task);
+    _startMarkReadFlushLoop();
   }
 
   void setIsRecoveringEventStream(bool value) {
     if (_isRecoveringEventStream == value) return;
     _isRecoveringEventStream = value;
     if (!value) {
-      _markReadWakeCompleter?.complete();
-      _markReadWakeCompleter = null;
+      _wakeMarkReadLoop();
     }
   }
 
-  Future<void> _waitForEventStreamRecovery() {
+  Future<void> _waitForMarkReadWake() {
+    _ensureListeningToMarkReadRetrySignals();
     final completer = _markReadWakeCompleter ??= Completer<void>();
     return completer.future;
   }
@@ -2298,15 +4386,12 @@ class MessageStoreImpl extends HasChannelStore
   Future<_MarkReadSendOutcome> _sendMarkReadOnScrollRequest(List<int> toSend) async {
     assert(toSend.isNotEmpty);
 
-    // TODO(#1581) mark as read locally for latency compensation
-    //   (in Unreads and on the message objects)
     try {
       await updateMessageFlags(connection,
         messages: toSend,
         op: UpdateMessageFlagsOp.add,
         flag: MessageFlag.read);
     } on ApiRequestException catch (e) {
-      // TODO(#1581) un-mark as read locally?
       return isRetryableRequestError(e)
         ? _MarkReadSendOutcome.retryableFailure
         : _MarkReadSendOutcome.dropBatch;
@@ -2314,33 +4399,235 @@ class MessageStoreImpl extends HasChannelStore
     return _MarkReadSendOutcome.sent;
   }
 
+  Future<_MarkReadSendOutcome> _sendPendingMarkReadNarrowStep(
+    _PendingMarkReadNarrowTask task,
+  ) async {
+    final maxId = task.maxMessageId;
+    if (maxId != null && maxId <= 0) {
+      if (!_disposed && task.narrow is CombinedFeedNarrow) {
+        unreads.handleAllMessagesReadSuccess();
+      }
+      return _MarkReadSendOutcome.sent;
+    }
+    if (maxId != null && task.anchorId != null && maxId <= task.anchorId!) {
+      if (!_disposed && task.narrow is CombinedFeedNarrow) {
+        unreads.handleAllMessagesReadSuccess();
+      }
+      return _MarkReadSendOutcome.sent;
+    }
+
+    final apiNarrow = task.narrow.apiEncode()..add(ApiNarrowIs(IsOperand.unread));
+    try {
+      if ((maxId != null && task.anchorId != null) || task.excludedIds.isNotEmpty) {
+        // Either both an exclusive lower bound (anchorId) and an inclusive upper
+        // bound (maxId) are active, OR one or more message IDs in this narrow
+        // were explicitly marked unread after the narrow was queued
+        // (`task.excludedIds.isNotEmpty`). Zulip's `/messages/flags/narrow`
+        // cannot express an opposite cutoff or per-ID exclusions, so query
+        // matching unread IDs forward from `anchorId` (or `AnchorCode.oldest`)
+        // and mutate strictly non-excluded IDs within bounds.
+        final Anchor fetchAnchor = task.anchorId != null
+          ? NumericAnchor(task.anchorId!)
+          : AnchorCode.oldest;
+        final fetched = await getMessages(
+          connection,
+          narrow: apiNarrow,
+          anchor: fetchAnchor,
+          includeAnchor: false,
+          numBefore: 0,
+          numAfter: _markReadOnScrollBatchSize,
+          allowEmptyTopicName: true,
+        );
+        if (_disposed) return _MarkReadSendOutcome.retryableFailure;
+        final batchIds = <int>[
+          for (final m in fetched.messages)
+            if ((task.anchorId == null || m.id > task.anchorId!)
+                && (maxId == null || m.id <= maxId)
+                && !task.excludedIds.contains(m.id))
+              m.id,
+        ];
+        final bool doneAfterBatch = fetched.foundNewest
+          || fetched.messages.isEmpty
+          || (maxId != null && fetched.messages.last.id >= maxId);
+        final int? nextAnchorId = doneAfterBatch
+          ? (maxId ?? fetched.messages.lastOrNull?.id ?? task.anchorId)
+          : fetched.messages.last.id;
+        if (batchIds.isNotEmpty) {
+          await updateMessageFlags(
+            connection,
+            messages: batchIds,
+            op: UpdateMessageFlagsOp.add,
+            flag: MessageFlag.read,
+          );
+          if (_disposed) return _MarkReadSendOutcome.retryableFailure;
+          task.anchorId = nextAnchorId;
+          _enqueueUpdatePendingMarkReadNarrowProgressInDb(task);
+        }
+        if (doneAfterBatch) {
+          if (!_disposed && task.narrow is CombinedFeedNarrow) {
+            unreads.handleAllMessagesReadSuccess();
+          }
+          return _MarkReadSendOutcome.sent;
+        }
+        if (batchIds.isEmpty) {
+          task.anchorId = nextAnchorId;
+          _enqueueUpdatePendingMarkReadNarrowProgressInDb(task);
+        }
+        return _MarkReadSendOutcome.continueNarrow;
+      }
+
+      if (maxId != null) {
+        final result = await updateMessageFlagsForNarrow(
+          connection,
+          anchor: NumericAnchor(maxId),
+          includeAnchor: true,
+          numBefore: _markReadOnScrollBatchSize,
+          numAfter: 0,
+          narrow: apiNarrow,
+          op: UpdateMessageFlagsOp.add,
+          flag: MessageFlag.read,
+        );
+        if (_disposed) return _MarkReadSendOutcome.retryableFailure;
+        final done = result.foundOldest || result.firstProcessedId == null;
+        if (done) {
+          if (!_disposed && task.narrow is CombinedFeedNarrow) {
+            unreads.handleAllMessagesReadSuccess();
+          }
+          return _MarkReadSendOutcome.sent;
+        }
+        task.maxMessageId = result.firstProcessedId! - 1;
+        _enqueueUpdatePendingMarkReadNarrowProgressInDb(task);
+        return _MarkReadSendOutcome.continueNarrow;
+      }
+
+      final Anchor anchor = task.anchorId != null
+        ? NumericAnchor(task.anchorId!)
+        : AnchorCode.oldest;
+      final result = await updateMessageFlagsForNarrow(
+        connection,
+        anchor: anchor,
+        includeAnchor: false,
+        numBefore: 0,
+        numAfter: _markReadOnScrollBatchSize,
+        narrow: apiNarrow,
+        op: UpdateMessageFlagsOp.add,
+        flag: MessageFlag.read,
+      );
+      if (_disposed) return _MarkReadSendOutcome.retryableFailure;
+      final done = result.foundNewest || result.lastProcessedId == null;
+      if (done) {
+        if (!_disposed && task.narrow is CombinedFeedNarrow) {
+          unreads.handleAllMessagesReadSuccess();
+        }
+        return _MarkReadSendOutcome.sent;
+      }
+      task.anchorId = result.lastProcessedId;
+      _enqueueUpdatePendingMarkReadNarrowProgressInDb(task);
+      return _MarkReadSendOutcome.continueNarrow;
+    } on ApiRequestException catch (e) {
+      return isRetryableRequestError(e)
+        ? _MarkReadSendOutcome.retryableFailure
+        : _MarkReadSendOutcome.dropBatch;
+    }
+  }
+
   @override
-  void markReadFromScroll(Iterable<int> messageIds) async {
+  void markReadFromScroll(Iterable<int> messageIds) {
     assert(!_disposed);
-    _markReadOnScrollQueue.addAll(messageIds);
+    final idsToQueue = <int>[];
+    for (final id in messageIds) {
+      if (_markReadOnScrollQueue.contains(id)) continue;
+      final message = messages[id];
+      final needsMarkRead = _carriedOverUnreadIds.contains(id)
+        || (message != null
+            ? !message.flags.contains(MessageFlag.read)
+            : (unreads.isUnread(id) ?? false));
+      if (needsMarkRead) {
+        idsToQueue.add(id);
+      }
+    }
+    if (idsToQueue.isNotEmpty) {
+      _applyMessageIdsReadLocally(
+        idsToQueue,
+        persistCachedMessagesToDb: true,
+        persistPendingIdsToDb: true,
+      );
+      _carriedOverUnreadIds.addAll(idsToQueue);
+      _markReadOnScrollQueue.addAll(idsToQueue);
+    }
+    if (_markReadOnScrollQueue.isNotEmpty || _pendingMarkReadNarrows.isNotEmpty) {
+      _startMarkReadFlushLoop();
+    }
+  }
+
+  void _startMarkReadFlushLoop() async {
     if (_markReadOnScrollBusy) return;
 
     _markReadOnScrollBusy = true;
     try {
-      do {
-        while (_isRecoveringEventStream) {
-          await _waitForEventStreamRecovery();
+      while (!_disposed
+             && (_pendingMarkReadNarrows.isNotEmpty || _markReadOnScrollQueue.isNotEmpty)) {
+        while (_isRecoveringEventStream
+               || _markReadFlushPausedForPollCatchUp
+               || !connectivityMonitor.hasConnectivity) {
+          await _waitForMarkReadWake();
           if (_disposed) return;
         }
 
+        if (_pendingMarkReadNarrows.isNotEmpty) {
+          final task = _pendingMarkReadNarrows.first;
+          final outcome = await _sendPendingMarkReadNarrowStep(task);
+          if (_disposed) return;
+
+          switch (outcome) {
+            case _MarkReadSendOutcome.continueNarrow:
+              _markReadBackoffMachine = null;
+            case _MarkReadSendOutcome.sent:
+              task.completed = true;
+              if (_pendingMarkReadNarrows.isNotEmpty
+                  && identical(_pendingMarkReadNarrows.first, task)) {
+                _pendingMarkReadNarrows.removeFirst();
+              }
+              _recordRecentlyCompletedNarrowTask(task);
+              _enqueueCompletePendingMarkReadNarrowInDb(
+                task,
+                retainAsSentOverlay: true,
+              );
+              _markReadBackoffMachine = null;
+            case _MarkReadSendOutcome.dropBatch:
+              task.completed = true;
+              if (_pendingMarkReadNarrows.isNotEmpty
+                  && identical(_pendingMarkReadNarrows.first, task)) {
+                _pendingMarkReadNarrows.removeFirst();
+              }
+              _enqueueCompletePendingMarkReadNarrowInDb(
+                task,
+                retainAsSentOverlay: false,
+              );
+              _markReadBackoffMachine = null;
+              _handlePermanentMarkReadRejection();
+            case _MarkReadSendOutcome.retryableFailure:
+              final backoffMachine = _markReadBackoffMachine ??= BackoffMachine();
+              final wakeFuture = _waitForMarkReadWake();
+              await backoffMachine.wait(abortTrigger: wakeFuture);
+              if (_disposed) return;
+          }
+          continue;
+        }
+
         final toSend = <int>[];
-        int numFromQueue = 0;
-        for (final messageId in _markReadOnScrollQueue.iterable) {
+        final candidateQueueTokens = <int, int>{};
+        for (final entry in _markReadOnScrollQueue.entries) {
           if (toSend.length == _markReadOnScrollBatchSize) {
             break;
           }
-          final message = messages[messageId];
-          if (message != null
-              ? !message.flags.contains(MessageFlag.read)
-              : _carriedOverUnreadIds.contains(messageId)) {
+          final messageId = entry.id;
+          if (_carriedOverUnreadIds.contains(messageId)
+              || (messages[messageId] != null
+                  && !messages[messageId]!.flags.contains(MessageFlag.read))) {
             toSend.add(messageId);
           }
-          numFromQueue++;
+          candidateQueueTokens[messageId] = entry.token;
         }
 
         final outcome = toSend.isEmpty
@@ -2350,19 +4637,42 @@ class MessageStoreImpl extends HasChannelStore
 
         switch (outcome) {
           case _MarkReadSendOutcome.sent:
-          case _MarkReadSendOutcome.dropBatch:
-            final removed = _markReadOnScrollQueue.removeFirstN(numFromQueue);
+          case _MarkReadSendOutcome.continueNarrow:
+            final removed = _markReadOnScrollQueue.removeMatchingTokens(candidateQueueTokens);
             _carriedOverUnreadIds.removeAll(removed);
+            if (toSend.isNotEmpty && removed.isNotEmpty) {
+              final sentSet = toSend.toSet();
+              for (final id in removed) {
+                if (sentSet.contains(id)) {
+                  _recentlyCompletedExplicitReadIds.add(id);
+                }
+              }
+            }
+            _enqueueCompletePendingMarkReadIdsInDb(
+              removed,
+              retainAsSentOverlay: toSend.isNotEmpty,
+            );
             _markReadBackoffMachine = null;
+            await _waitMarkReadDebounce();
+            if (_disposed) return;
+          case _MarkReadSendOutcome.dropBatch:
+            final removed = _markReadOnScrollQueue.removeMatchingTokens(candidateQueueTokens);
+            _carriedOverUnreadIds.removeAll(removed);
+            _enqueueCompletePendingMarkReadIdsInDb(
+              removed,
+              retainAsSentOverlay: false,
+            );
+            _markReadBackoffMachine = null;
+            _handlePermanentMarkReadRejection();
             await _waitMarkReadDebounce();
             if (_disposed) return;
           case _MarkReadSendOutcome.retryableFailure:
             final backoffMachine = _markReadBackoffMachine ??= BackoffMachine();
-            final wakeFuture = _waitForEventStreamRecovery();
+            final wakeFuture = _waitForMarkReadWake();
             await backoffMachine.wait(abortTrigger: wakeFuture);
             if (_disposed) return;
         }
-      } while (_markReadOnScrollQueue.isNotEmpty);
+      }
     } finally {
       if (!_disposed) {
         _markReadOnScrollBusy = false;
@@ -2515,6 +4825,10 @@ class MessageStoreImpl extends HasChannelStore
             _maybeStaleMessages.add(result.id);
           }
         }
+        if (_hasActiveLocalReadOverlay(result)
+            && !result.flags.contains(MessageFlag.read)) {
+          result.flags = [...result.flags, MessageFlag.read];
+        }
         this.messages[message.id] = result;
         (newlyLearned ??= []).add(result);
         messages[writeIndex++] = result;
@@ -2550,6 +4864,10 @@ class MessageStoreImpl extends HasChannelStore
           candidate,
           ticket: ticket,
         );
+        if (_hasActiveLocalReadOverlay(result)
+            && !result.flags.contains(MessageFlag.read)) {
+          result.flags = [...result.flags, MessageFlag.read];
+        }
         final bool unchangedBody = canWriteDb && hasSamePersistedMessageData(existing, result);
         if (!identical(result, existing)) {
           if (coverageEnabled
@@ -2558,15 +4876,15 @@ class MessageStoreImpl extends HasChannelStore
               && (existing.streamId != result.streamId
                   || serverTopicFold(existing.topic.apiName)
                       != serverTopicFold(result.topic.apiName))) {
-            _coverage.forget(
-              CoverageKeys.topic(result.streamId, result.topic.apiName),
-              _keysOfMessage(existing),
-              existing.id,
-            );
+              _coverage.forget(
+                CoverageKeys.topic(result.streamId, result.topic.apiName),
+                _keysOfMessage(existing),
+                existing.id,
+              );
+            }
+            this.messages[message.id] = result;
+            (clobbered ??= []).add((oldMessage: existing, newMessage: result));
           }
-          this.messages[message.id] = result;
-          (clobbered ??= []).add((oldMessage: existing, newMessage: result));
-        }
         messages[writeIndex++] = result;
         if (canWriteDb && shouldPersistMessage(result)) {
           final rawMap = rawById?[result.id];
@@ -4051,6 +6369,10 @@ class MessageStoreImpl extends HasChannelStore
       starredOverride: starredOverride,
     );
     _raceBuffer.applyEffectsAfter(readMark, decoded);
+    if (_hasActiveLocalReadOverlay(decoded)
+        && !decoded.flags.contains(MessageFlag.read)) {
+      decoded.flags = [...decoded.flags, MessageFlag.read];
+    }
 
     if (decoded is StreamMessage) {
       if (_raceBuffer.wasRemovedOrPurgedAfter(
@@ -4532,16 +6854,37 @@ class MessageStoreImpl extends HasChannelStore
   }
 
   void _handleUpdateMessageEventContent(UpdateMessageEvent event) {
+    if (!_replayingEvents
+        && !_pendingMarkReadRestored
+        && !event.flags.contains(MessageFlag.read)
+        && event.flags.any((flag) => flag.isMentionFlag)) {
+      final prev = _liveMentionAddMaxEventIdById[event.messageId];
+      if (prev == null || event.id > prev) {
+        _liveMentionAddMaxEventIdById[event.messageId] = event.id;
+      }
+    }
+    final existingMessage = messages[event.messageId];
+    final preserveLocalRead = !_replayingEvents
+      && !event.flags.contains(MessageFlag.read)
+      && _hasActiveLocalReadOverlayForId(event.messageId, existingMessage);
+    final preserveExistingReadInDb = !_replayingEvents
+      && !preserveLocalRead
+      && !event.flags.contains(MessageFlag.read)
+      && _hasPendingInBoundsDbMatchForId(event.messageId, existingMessage);
+    final effectiveFlags = preserveLocalRead
+      ? <MessageFlag>[...event.flags, MessageFlag.read]
+      : event.flags;
     final effect = ContentEffect(
       messageId: event.messageId,
-      flags: event.flags,
+      flags: effectiveFlags,
+      preserveExistingReadInDb: preserveExistingReadInDb,
       editState: event.origContent != null ? MessageEditState.edited : null,
       renderedContent: event.renderedContent,
       isMeMessage: event.isMeMessage,
     );
     _recordEffect(effect);
 
-    final message = messages[effect.messageId];
+    final message = existingMessage;
     if (message == null) return;
 
     if (effect.editState != null) {
@@ -4688,6 +7031,77 @@ class MessageStoreImpl extends HasChannelStore
     for (final view in _messageListViews) {
       view.messagesMoved(messageMove: messageMove, messageIds: event.messageIds);
     }
+
+    // If any pending (or just-completed over HTTP, before its `add read` event
+    // arrived) topic/channel mark-as-read narrow had optimistically marked one
+    // of these messages read locally before it moved out of that narrow,
+    // promote those moved IDs into the explicit-ID send queue.
+    if (!_replayingEvents && !_pendingMarkReadRestored) {
+      if (event.messageIds.isNotEmpty) {
+        _liveMovesIntoScope.add((
+          origStreamId: origStreamId,
+          streamId: newStreamId,
+          topicKey: serverTopicFold(newTopic.apiName),
+          eventId: event.id,
+          messageIds: event.messageIds,
+        ));
+      }
+    }
+    if (!_replayingEvents
+        && (_pendingMarkReadNarrows.isNotEmpty
+            || _recentlyCompletedMarkReadNarrows.isNotEmpty)) {
+      final promotedIds = <int>{};
+      final removedIdsByTask = <_PendingMarkReadNarrowTask, List<int>>{};
+      void checkTasksForMove(Iterable<_PendingMarkReadNarrowTask> tasks, {required bool allowCompleted}) {
+        for (final task in tasks) {
+          if (!allowCompleted && task.completed) continue;
+          if (task.locallyMarkedIds.isEmpty && task.pendingDbMatchCount == 0) continue;
+          final bool movedOut = switch (task.narrow) {
+            TopicNarrow(:final channelId, :final topic) =>
+              channelId == origStreamId
+              && serverTopicFold(topic.apiName) == serverTopicFold(origTopic.apiName)
+              && (newStreamId != origStreamId
+                  || serverTopicFold(newTopic.apiName) != serverTopicFold(origTopic.apiName)),
+            ChannelNarrow(:final channelId) =>
+              channelId == origStreamId && newStreamId != origStreamId,
+            _ => false,
+          };
+          if (!movedOut) continue;
+          for (final id in event.messageIds) {
+            if (task.locallyMarkedIds.remove(id)) {
+              promotedIds.add(id);
+              (removedIdsByTask[task] ??= []).add(id);
+            } else if (task.pendingDbMatchCount > 0 && !task.excludedIds.contains(id)) {
+              task.movedOutWhileDbMatchPending.add(id);
+            }
+          }
+        }
+      }
+      checkTasksForMove(_pendingMarkReadNarrows, allowCompleted: false);
+      checkTasksForMove(_recentlyCompletedMarkReadNarrows, allowCompleted: true);
+      _recentlyCompletedMarkReadNarrows.removeWhere(
+        (t) => t.locallyMarkedIds.isEmpty && t.pendingDbMatchCount == 0);
+      final trimmedByRowId = <int, List<int>>{};
+      for (final entry in removedIdsByTask.entries) {
+        entry.key.pendingPromotionIds.addAll(entry.value);
+        if (entry.key.dbRowId case final rowId?) {
+          trimmedByRowId[rowId] = entry.value;
+        }
+      }
+      if (promotedIds.isNotEmpty) {
+        final sortedPromoted = promotedIds.toList()..sort();
+        _applyMessageIdsReadLocally(
+          sortedPromoted,
+          persistCachedMessagesToDb: true,
+          persistPendingIdsToDb: true,
+          removeLocallyMarkedIdsByNarrowRowId: trimmedByRowId,
+          clearPendingPromotionIdsByTask: removedIdsByTask,
+        );
+        _carriedOverUnreadIds.addAll(sortedPromoted);
+        _markReadOnScrollQueue.addAll(sortedPromoted);
+        _startMarkReadFlushLoop();
+      }
+    }
   }
 
   /// Handle a [DeleteMessageEvent]
@@ -4757,7 +7171,89 @@ class MessageStoreImpl extends HasChannelStore
       }
     }
 
+    if (!_replayingEvents && event.flag == MessageFlag.read) {
+      if (isAdd) {
+        if ((event as UpdateMessageFlagsAddEvent).all) {
+          _recentlyCompletedExplicitReadIds.clear();
+          _recentlyCompletedMarkReadNarrows.clear();
+          for (final task in _pendingMarkReadNarrows) {
+            task.pendingPromotionIds.clear();
+          }
+          _enqueueRemoveLocallyMarkedIdsFromPendingNarrowsInDb(
+            const [],
+            clearAll: true,
+          );
+        } else if (event.messages.isNotEmpty) {
+          _recentlyCompletedExplicitReadIds.removeAll(event.messages);
+          for (final task in _pendingMarkReadNarrows) {
+            task.pendingPromotionIds.removeAll(event.messages);
+          }
+          if (_recentlyCompletedMarkReadNarrows.isNotEmpty) {
+            for (final task in _recentlyCompletedMarkReadNarrows) {
+              task.locallyMarkedIds.removeAll(event.messages);
+              task.pendingPromotionIds.removeAll(event.messages);
+              task.movedOutWhileDbMatchPending.removeAll(event.messages);
+            }
+            _recentlyCompletedMarkReadNarrows.removeWhere(
+              (t) => t.locallyMarkedIds.isEmpty && t.pendingDbMatchCount == 0);
+          }
+          _enqueueRemoveLocallyMarkedIdsFromPendingNarrowsInDb(event.messages);
+        }
+      } else if (event.messages.isNotEmpty) {
+        for (final id in event.messages) {
+          _bumpMarkReadIdGen(id);
+          final prevUnreadEv = _liveUnreadMaxEventIdById[id];
+          if (prevUnreadEv == null || event.id > prevUnreadEv) {
+            _liveUnreadMaxEventIdById[id] = event.id;
+          }
+        }
+        _markReadOnScrollQueue.removeAll(event.messages);
+        _carriedOverUnreadIds.removeAll(event.messages);
+        _recentlyCompletedExplicitReadIds.removeAll(event.messages);
+        for (final task in _pendingMarkReadNarrows) {
+          task.locallyMarkedIds.removeAll(event.messages);
+          task.pendingPromotionIds.removeAll(event.messages);
+          task.movedOutWhileDbMatchPending.removeAll(event.messages);
+          task.excludedIds.addAll(event.messages);
+        }
+        for (final task in _recentlyCompletedMarkReadNarrows) {
+          task.locallyMarkedIds.removeAll(event.messages);
+          task.pendingPromotionIds.removeAll(event.messages);
+          task.movedOutWhileDbMatchPending.removeAll(event.messages);
+        }
+        _recentlyCompletedMarkReadNarrows.removeWhere(
+          (t) => t.locallyMarkedIds.isEmpty && t.pendingDbMatchCount == 0);
+        final cursor = currentEventCursorInfo?.call();
+        _enqueueDeletePendingMarkReadIdsFromDbIfNotQueued(
+          event.messages,
+          alsoAppendExcludedToNarrows: true,
+          removeEventQueueId: cursor?.queueId,
+          removeEventId: event.id,
+        );
+      }
+    }
+
+    if (!_replayingEvents
+        && !_pendingMarkReadRestored
+        && isAdd
+        && event.flag.isMentionFlag) {
+      for (final id in event.messages) {
+        final prev = _liveMentionAddMaxEventIdById[id];
+        if (prev == null || event.id > prev) {
+          _liveMentionAddMaxEventIdById[id] = event.id;
+        }
+      }
+    }
+
     if (event.flag == MessageFlag.starred) {
+      if (!_replayingEvents && !_pendingMarkReadRestored && isAdd) {
+        for (final id in event.messages) {
+          final prev = _liveStarredAddMaxEventIdById[id];
+          if (prev == null || event.id > prev) {
+            _liveStarredAddMaxEventIdById[id] = event.id;
+          }
+        }
+      }
       isAdd
         ? starredMessages.addAll(event.messages)
         : starredMessages.removeAll(event.messages);
@@ -4823,8 +7319,63 @@ class MessageStoreImpl extends HasChannelStore
 
 enum _MarkReadSendOutcome {
   sent,
+  continueNarrow,
   dropBatch,
   retryableFailure,
+}
+
+class _PendingMarkReadNarrowTask {
+  _PendingMarkReadNarrowTask({
+    required this.narrow,
+    this.anchorId,
+    this.maxMessageId,
+    int? initialAnchorId,
+    int? initialMaxMessageId,
+    bool hasExplicitInitialBounds = false,
+    Set<int>? locallyMarkedIds,
+    Set<int>? excludedIds,
+    this.dbRowId,
+    this.insertEnqueued = false,
+  }) : initialAnchorId = hasExplicitInitialBounds
+         ? initialAnchorId
+         : (initialAnchorId ?? anchorId),
+       initialMaxMessageId = hasExplicitInitialBounds
+         ? initialMaxMessageId
+         : (initialMaxMessageId ?? maxMessageId) {
+    if (locallyMarkedIds != null && locallyMarkedIds.isNotEmpty) {
+      this.locallyMarkedIds.addAll(locallyMarkedIds);
+    }
+    if (excludedIds != null && excludedIds.isNotEmpty) {
+      this.excludedIds.addAll(excludedIds);
+    }
+  }
+
+  final Narrow narrow;
+  int? anchorId;
+  int? maxMessageId;
+  final int? initialAnchorId;
+  final int? initialMaxMessageId;
+  final Set<int> locallyMarkedIds = {};
+  final Set<int> pendingPromotionIds = {};
+  final Set<int> excludedIds = {};
+  final Set<int> movedOutWhileDbMatchPending = {};
+  int pendingDbMatchCount = 0;
+  int? dbRowId;
+  bool insertEnqueued;
+  bool completed = false;
+  ({String queueId, int lastEventId})? queuedCursorInfo;
+  ({String queueId, int lastEventId})? sentBridgeInfo;
+
+  Set<int> get persistedLocallyMarkedIdsSet =>
+    pendingPromotionIds.isEmpty
+      ? locallyMarkedIds
+      : <int>{...locallyMarkedIds, ...pendingPromotionIds};
+
+  List<int>? persistedLocallyMarkedIdsSnapshot() {
+    final merged = persistedLocallyMarkedIdsSet;
+    if (merged.isEmpty) return null;
+    return merged.toList()..sort();
+  }
 }
 
 class _MarkReadOnScrollQueue {
@@ -4832,34 +7383,67 @@ class _MarkReadOnScrollQueue {
 
   bool get isNotEmpty => _queue.isNotEmpty;
 
-  final _set = <int>{};
-  final _queue = QueueList<int>();
+  bool contains(int messageId) => _tokenById.containsKey(messageId);
 
-  /// Add [messageIds] to the end of the queue,
+  int _nextToken = 0;
+  final _tokenById = <int, int>{};
+  final _queue = QueueList<({int id, int token})>();
+
+  /// Add [messageIds] to the end of the queue with fresh generation tokens,
   /// if they aren't already in the queue.
   void addAll(Iterable<int> messageIds) {
     for (final messageId in messageIds) {
-      if (_set.add(messageId)) {
-        _queue.add(messageId);
+      if (!_tokenById.containsKey(messageId)) {
+        final token = ++_nextToken;
+        _tokenById[messageId] = token;
+        _queue.add((id: messageId, token: token));
       }
     }
   }
 
-  Iterable<int> get iterable => _queue;
+  Iterable<int> get iterable => _queue.map((e) => e.id);
 
-  List<int> removeFirstN(int n) {
+  Iterable<({int id, int token})> get entries => _queue;
+
+  /// Remove only entries whose current token matches [expectedTokensById], so a
+  /// message removed by an unread event and re-queued while an older HTTP
+  /// request was in flight is never consumed by the older completion!
+  List<int> removeMatchingTokens(Map<int, int> expectedTokensById) {
+    if (expectedTokensById.isEmpty) return const [];
     final removed = <int>[];
-    for (int i = 0; i < n; i++) {
-      if (_queue.isEmpty) break;
-      final id = _queue.removeFirst();
-      _set.remove(id);
-      removed.add(id);
-    }
+    _queue.removeWhere((entry) {
+      final expected = expectedTokensById[entry.id];
+      if (expected != null && expected == entry.token) {
+        _tokenById.remove(entry.id);
+        removed.add(entry.id);
+        return true;
+      }
+      return false;
+    });
     return removed;
   }
 
+  List<int> removeMatching(Iterable<int> idsToRemove) {
+    final target = idsToRemove.toSet();
+    if (target.isEmpty) return const [];
+    final removed = <int>[];
+    _queue.removeWhere((entry) {
+      if (target.contains(entry.id)) {
+        _tokenById.remove(entry.id);
+        removed.add(entry.id);
+        return true;
+      }
+      return false;
+    });
+    return removed;
+  }
+
+  void removeAll(Iterable<int> idsToRemove) {
+    removeMatching(idsToRemove);
+  }
+
   void clear() {
-    _set.clear();
+    _tokenById.clear();
     _queue.clear();
   }
 }

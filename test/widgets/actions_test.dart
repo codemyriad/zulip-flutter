@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
+import 'package:zulip/api/backoff.dart';
 import 'package:zulip/api/model/initial_snapshot.dart';
 import 'package:zulip/api/model/model.dart';
 import 'package:zulip/api/model/narrow.dart';
@@ -22,6 +23,7 @@ import '../api/fake_api.dart';
 import '../example_data.dart' as eg;
 import '../flutter_checks.dart';
 import '../model/binding.dart';
+import '../model/test_store.dart';
 import '../stdlib_checks.dart';
 import '../test_clipboard.dart';
 import 'dialog_checks.dart';
@@ -134,6 +136,173 @@ void main() {
         await tester.pump(Duration.zero); // wait through API request
         await future;
         check(store.unreads.oldUnreadsMissing).isFalse();
+      });
+
+      testWidgets('on NetworkException marks narrow read locally without error dialog and queues sync', (tester) async {
+        BackoffMachine.debugDuration = const Duration(seconds: 5);
+        addTearDown(() => BackoffMachine.debugDuration = null);
+
+        final channel = eg.stream(streamId: 42);
+        final msg = eg.streamMessage(id: 100, stream: channel, topic: 'Cassini Live', flags: []);
+        final narrow = TopicNarrow.ofMessage(msg);
+        await prepare(tester, unreadMsgs: eg.unreadMsgs(channels: [
+          eg.unreadChannelMsgs(
+            streamId: channel.streamId,
+            topic: 'Cassini Live',
+            unreadMessageIds: [msg.id],
+          ),
+        ]));
+        await store.addStream(channel);
+        await store.addSubscription(eg.subscription(channel));
+        await store.addMessage(msg);
+
+        // First response fails the initial /messages/flags/narrow request;
+        // second response fails the background flush loop's immediate attempt so it backs off.
+        connection.prepare(httpException: http.ClientException('Failed host lookup'));
+        connection.prepare(httpException: http.ClientException('Still offline'));
+        final future = ZulipAction.markNarrowAsRead(context, narrow);
+        await tester.pump(Duration.zero);
+        await future;
+
+        // No error dialog is shown; local unread state is immediately cleared.
+        checkNoDialog(tester);
+        check(store.unreads.countInNarrow(narrow)).equals(0);
+        check(store.messages[msg.id]!.flags).contains(MessageFlag.read);
+        connection.takeRequests();
+
+        // After backoff expires, the queued read flag flushes cleanly.
+        connection.prepare(json: UpdateMessageFlagsResult(messages: [msg.id]).toJson());
+        await tester.pump(const Duration(seconds: 5));
+        check(connection.takeRequests()).single.isA<http.Request>()
+          ..method.equals('POST')
+          ..url.path.equals('/api/v1/messages/flags')
+          ..bodyFields.deepEquals({
+            'messages': jsonEncode([msg.id]),
+            'op': 'add',
+            'flag': 'read',
+          });
+        await tester.pump(const Duration(milliseconds: 500));
+      });
+
+      testWidgets('queues narrow onto replacement store when store is replaced while confirmation dialog is open', (tester) async {
+        final channel = eg.stream(streamId: 48);
+        final msg = eg.streamMessage(id: 200, stream: channel, topic: 'Dialog Replace', flags: []);
+        final narrow = ChannelNarrow(channel.streamId);
+        await prepare(tester, unreadMsgs: eg.unreadMsgs(channels: [
+          eg.unreadChannelMsgs(
+            streamId: channel.streamId,
+            topic: 'Dialog Replace',
+            unreadMessageIds: [msg.id],
+          ),
+        ]));
+        await store.addStream(channel);
+        await store.addSubscription(eg.subscription(channel));
+
+        // Open confirmation dialog for ChannelNarrow.
+        final future = ZulipAction.markNarrowAsRead(context, narrow);
+        await tester.pump();
+        checkConfirmDialog(tester, 1);
+
+        // Simulate device going offline and store being replaced while dialog is open!
+        testBinding.globalStore.connectivityMonitor;
+        await tester.pump();
+        testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
+        await tester.pump();
+
+        // Trigger store replacement via BAD_EVENT_QUEUE_ID on old store's UpdateMachine.
+        final updateMachine = store.updateMachine!;
+        updateMachine.debugPauseLoop();
+        updateMachine.poll();
+        updateMachine.debugPrepareLoopError(
+          eg.apiExceptionBadEventQueueId(queueId: store.queueId));
+        updateMachine.debugAdvanceLoop();
+        await tester.pump();
+        await tester.pump(Duration.zero);
+
+        final newStore = testBinding.globalStore.perAccountSync(eg.selfAccount.id)!;
+        check(newStore).not((it) => it.identicalTo(store));
+        check(store.disposed).isTrue();
+        await newStore.addStream(channel);
+        await newStore.addSubscription(eg.subscription(channel));
+        check(newStore.unreads.countInNarrow(narrow)).equals(1);
+
+        // Re-locate confirm button after the GlobalStore rebuild and tap confirm —
+        // must NOT crash on assert(!_disposed) and must apply to newStore!
+        final (rebuiltConfirmButton, _) = checkConfirmDialog(tester, 1);
+        await tester.tap(find.byWidget(rebuiltConfirmButton));
+        await tester.pump(Duration.zero);
+        await future;
+
+        check(newStore.unreads.countInNarrow(narrow)).equals(0);
+        await tester.pump(const Duration(seconds: 10));
+      });
+
+      testWidgets('resumes from partial batch anchor after retryable failure mid-pagination', (tester) async {
+        BackoffMachine.debugDuration = const Duration(seconds: 5);
+        addTearDown(() => BackoffMachine.debugDuration = null);
+
+        final channel = eg.stream(streamId: 49);
+        final m1 = eg.streamMessage(id: 100, stream: channel, topic: 'Resume', flags: []);
+        final m2 = eg.streamMessage(id: 200, stream: channel, topic: 'Resume', flags: []);
+        final narrow = TopicNarrow.ofMessage(m1);
+        await prepare(tester, unreadMsgs: eg.unreadMsgs(channels: [
+          eg.unreadChannelMsgs(
+            streamId: channel.streamId,
+            topic: 'Resume',
+            unreadMessageIds: [m1.id, m2.id],
+          ),
+        ]));
+        await store.addStream(channel);
+        await store.addSubscription(eg.subscription(channel));
+        await store.addMessages([m1, m2]);
+
+        // Batch 1 succeeds up to lastProcessedId=100 (foundNewest: false);
+        // Batch 2 hits a NetworkException; background flush immediate try also fails into backoff.
+        connection.prepare(json: UpdateMessageFlagsForNarrowResult(
+          processedCount: 1,
+          updatedCount: 1,
+          firstProcessedId: 100,
+          lastProcessedId: 100,
+          foundOldest: true,
+          foundNewest: false,
+        ).toJson());
+        connection.prepare(httpException: http.ClientException('Dropped mid-pagination'));
+        connection.prepare(httpException: http.ClientException('Still offline'));
+
+        final future = ZulipAction.markNarrowAsRead(context, narrow);
+        await tester.pump(Duration.zero);
+        await future;
+
+        checkNoDialog(tester);
+        // Local update only touched > 100 (so m2 is marked read locally; m1 stayed untouched by fallback).
+        check(store.unreads.isUnread(200)).equals(false);
+        connection.takeRequests();
+
+        // After 5s backoff, replay fetches unread matches forward from anchor=100
+        // (never touching <= 100) and sends /messages/flags strictly for (100, 200]!
+        connection.prepare(json: GetMessagesResult(
+          anchor: 100,
+          foundNewest: true,
+          foundOldest: false,
+          foundAnchor: false,
+          historyLimited: false,
+          messages: [m2],
+        ).toJson());
+        connection.prepare(json: UpdateMessageFlagsResult(messages: [200]).toJson());
+        await tester.pump(const Duration(seconds: 5));
+        final retryReqs = connection.takeRequests();
+        check(retryReqs).length.equals(2);
+        check(retryReqs[0]).isA<http.Request>()
+          ..method.equals('GET')
+          ..url.path.equals('/api/v1/messages')
+          ..url.queryParameters['anchor'].equals('100')
+          ..url.queryParameters['include_anchor'].equals('false')
+          ..url.queryParameters['num_before'].equals('0')
+          ..url.queryParameters['num_after'].equals('1000');
+        check(retryReqs[1]).isA<http.Request>()
+          ..method.equals('POST')
+          ..url.path.equals('/api/v1/messages/flags')
+          ..bodyFields['messages'].equals(jsonEncode([200]));
       });
     });
 

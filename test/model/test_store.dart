@@ -308,6 +308,15 @@ class TestGlobalStoreBackend implements GlobalStoreBackend {
     _serverEventBatches.remove(snapshot.accountId);
     _serverSnapshots[snapshot.accountId] = snapshot;
     _serverSnapshotData[snapshot.accountId] = data;
+    final db = _messageDb;
+    if (db != null) {
+      await db.transaction(() => db.pruneSentPendingMarkReadFromStoredEventsInTxn(
+        snapshot.accountId,
+        queueId: snapshot.queueId,
+        committedEventId: snapshot.lastEventId,
+        snapshotStored: true,
+      ));
+    }
     return true;
   }
 
@@ -334,6 +343,9 @@ class TestGlobalStoreBackend implements GlobalStoreBackend {
       data: data,
     );
   }
+
+  @override
+  Future<bool> hasExistingMessageDatabase() async => _messageDb != null;
 
   @override
   Future<void> doWipeAllMessageCache() async {
@@ -363,6 +375,15 @@ class TestGlobalStoreBackend implements GlobalStoreBackend {
         queueId: queueId,
         lastEventId: lastEventId,
         data: data));
+      final db = _messageDb;
+      if (db != null) {
+        await db.transaction(() => db.pruneSentPendingMarkReadFromStoredEventsInTxn(
+          accountId,
+          queueId: queueId,
+          committedEventId: lastEventId,
+          persistedEventData: data,
+        ));
+      }
     }
     return true;
   }

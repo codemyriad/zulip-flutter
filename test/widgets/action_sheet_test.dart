@@ -518,12 +518,12 @@ void main() {
         checkNoDialog(tester);
       });
 
-      testWidgets('request fails', (tester) async {
+      testWidgets('permanent request failure shows error dialog', (tester) async {
         final zulipLocalizations = GlobalLocalizations.zulipLocalizations;
 
         await prepare();
         await showFromInbox(tester);
-        connection.prepare(httpException: http.ClientException('Oops'));
+        connection.prepare(apiException: eg.apiBadRequest(message: 'Invalid narrow'));
         await tester.tap(findButtonForLabel('Mark channel as read'));
         await tester.pump();
         await tester.pump();
@@ -537,6 +537,36 @@ void main() {
         checkRequest(someChannel.streamId);
         checkErrorDialog(tester,
           expectedTitle: "Mark as read failed");
+      });
+
+      testWidgets('network failure marks channel read locally without error dialog', (tester) async {
+        final zulipLocalizations = GlobalLocalizations.zulipLocalizations;
+
+        await prepare();
+        final message = eg.streamMessage(stream: someChannel, topic: someTopic, flags: []);
+        await store.addMessage(message);
+        check(store.unreads.countInChannel(someChannel.streamId)).isGreaterThan(0);
+
+        await showFromInbox(tester);
+        connection.prepare(httpException: http.ClientException('Offline'));
+        connection.prepare(httpException: http.ClientException('Still offline'));
+        await tester.tap(findButtonForLabel('Mark channel as read'));
+        await tester.pump();
+        await tester.pump();
+        final (confirmButton, _) = checkSuggestedActionDialog(tester,
+          expectedTitle: zulipLocalizations.markAllAsReadConfirmationDialogTitleNoCount,
+          expectedMessage: zulipLocalizations.markAllAsReadConfirmationDialogMessage,
+          expectedActionButtonText: zulipLocalizations.markAllAsReadConfirmationDialogConfirmButton);
+        await tester.tap(find.byWidget(confirmButton));
+        await tester.pump(Duration.zero);
+
+        checkNoDialog(tester);
+        check(store.unreads.countInChannel(someChannel.streamId)).equals(0);
+        check(store.messages[message.id]!.flags).contains(MessageFlag.read);
+
+        // Drain backoff retry cleanly.
+        connection.prepare(json: UpdateMessageFlagsResult(messages: [message.id]).toJson());
+        await tester.pump(const Duration(seconds: 15));
       });
     });
 

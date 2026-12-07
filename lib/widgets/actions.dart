@@ -34,7 +34,8 @@ abstract final class ZulipAction {
   /// A confirmation dialog is shown if the narrow is a non-conversation narrow.
   static Future<void> markNarrowAsRead(BuildContext context, Narrow narrow) async {
     final zulipLocalizations = ZulipLocalizations.of(context);
-    final store = PerAccountStoreWidget.of(context);
+    var store = PerAccountStoreWidget.of(context);
+    final accountId = store.accountId;
 
     // See link when deciding behavior for a new narrow:
     // https://chat.zulip.org/#narrow/channel/48-mobile/topic/mark.20all.20messages.20as.20read/near/2261768
@@ -65,6 +66,18 @@ abstract final class ZulipAction {
       if (!context.mounted) return;
     }
 
+    final globalStore = GlobalStoreWidget.of(context);
+    final liveStore = globalStore.perAccountSync(accountId);
+    if (liveStore == null || liveStore.disposed) return;
+    store = liveStore;
+
+    if (!globalStore.connectivityMonitor.hasConnectivity
+        || store.isRecoveringEventStream) {
+      store.markNarrowAsReadAndQueue(narrow);
+      return;
+    }
+
+    int? lastProcessedAnchorId;
     final didPass = await updateMessageFlagsStartingFromAnchor(
       context: context,
       // Include `is:unread` in the narrow.  That has a database index, so
@@ -83,13 +96,25 @@ abstract final class ZulipAction {
       includeAnchor: false,
       op: UpdateMessageFlagsOp.add,
       flag: MessageFlag.read,
+      onBatchProcessed: (lastProcessedId) {
+        lastProcessedAnchorId = lastProcessedId;
+      },
+      onRetryableFailure: () {
+        final targetStore = globalStore.perAccountSync(accountId);
+        if (targetStore != null && !targetStore.disposed) {
+          targetStore.markNarrowAsReadAndQueue(narrow, anchorId: lastProcessedAnchorId);
+        }
+      },
       onCompletedMessage: zulipLocalizations.markAsReadComplete,
       progressMessage: zulipLocalizations.markAsReadInProgress,
       onFailedTitle: zulipLocalizations.errorMarkAsReadFailedTitle);
 
-    if (!didPass || !context.mounted) return;
+    if (!didPass) return;
     if (narrow is CombinedFeedNarrow) {
-      PerAccountStoreWidget.of(context).unreads.handleAllMessagesReadSuccess();
+      final targetStore = globalStore.perAccountSync(accountId);
+      if (targetStore != null && !targetStore.disposed) {
+        targetStore.unreads.handleAllMessagesReadSuccess();
+      }
     }
   }
 
@@ -140,11 +165,14 @@ abstract final class ZulipAction {
     required String Function(int) onCompletedMessage,
     required String progressMessage,
     required String onFailedTitle,
+    void Function(int lastProcessedId)? onBatchProcessed,
+    VoidCallback? onRetryableFailure,
   }) async {
+    ScaffoldMessengerState? scaffoldMessenger;
     try {
       final store = PerAccountStoreWidget.of(context);
       final connection = store.connection;
-      final scaffoldMessenger = ScaffoldMessenger.of(context);
+      scaffoldMessenger = ScaffoldMessenger.of(context);
 
       // Compare web's `mark_all_as_read` in web/src/unread_ops.js
       // and zulip-mobile's `markAsUnreadFromMessage` in src/action-sheets/index.js .
@@ -164,6 +192,9 @@ abstract final class ZulipAction {
           narrow: apiNarrow,
           op: op,
           flag: flag);
+        if (result.lastProcessedId != null) {
+          onBatchProcessed?.call(result.lastProcessedId!);
+        }
         if (!context.mounted) {
           scaffoldMessenger.clearSnackBars();
           return false;
@@ -213,6 +244,11 @@ abstract final class ZulipAction {
           content: Text(progressMessage)));
       }
     } catch (e) {
+      if (onRetryableFailure != null && isRetryableRequestError(e)) {
+        scaffoldMessenger?.clearSnackBars();
+        onRetryableFailure();
+        return false;
+      }
       if (!context.mounted) return false;
       final zulipLocalizations = ZulipLocalizations.of(context);
       final message = switch (e) {

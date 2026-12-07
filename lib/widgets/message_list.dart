@@ -952,6 +952,11 @@ class _MessageListState extends State<MessageList> with PerAccountStoreAwareStat
         return;
       }
 
+      if (_effectiveMarkReadOnScroll()
+          && (ModalRoute.of(context)?.isCurrent ?? true)) {
+        _markReadFromScroll();
+      }
+
       // If fetchInitial or fetchOlder/fetchNewer
       // haven't filled model.messages with any visible (i.e. unmuted) messages,
       // or anyway not enough to fill the screen, fetch again.
@@ -1771,6 +1776,7 @@ class _MarkAsReadWidgetState extends State<MarkAsReadWidget> with PerAccountStor
     if (!context.mounted) return;
     setState(() => _loading = true);
     await ZulipAction.markNarrowAsRead(context, widget.narrow);
+    if (!mounted) return;
     setState(() => _loading = false);
   }
 

@@ -1401,4 +1401,114 @@ void main() {
       checkNotifiedOnce();
       check(model).oldUnreadsMissing.isFalse();
   });
+
+  group('local read marking', () {
+    test('markMessagesAsReadLocally removes specified unread IDs and notifies only when changed', () {
+      final stream = eg.stream(streamId: 10);
+      final m1 = eg.streamMessage(id: 1, stream: stream, topic: 'a', flags: []);
+      final m2 = eg.streamMessage(id: 2, stream: stream, topic: 'a', flags: [MessageFlag.mentioned]);
+      final m3 = eg.dmMessage(id: 3, from: eg.otherUser, to: [eg.selfUser], flags: []);
+
+      prepare();
+      fillWithMessages([m1, m2, m3]);
+
+      check(model.markMessagesAsReadLocally([999])).isFalse();
+      checkNotNotified();
+
+      check(model.markMessagesAsReadLocally([m1.id, m2.id])).isTrue();
+      checkNotifiedOnce();
+      m1.flags.add(MessageFlag.read);
+      m2.flags.add(MessageFlag.read);
+      checkMatchesMessages([m1, m2, m3]);
+    });
+
+    test('markNarrowAsReadLocally updates topic, channel, DM, mentions, and combined feed with maxMessageId bound', () {
+      final stream1 = eg.stream(streamId: 10);
+      final stream2 = eg.stream(streamId: 20);
+      final m1 = eg.streamMessage(id: 1, stream: stream1, topic: 'alpha', flags: []);
+      final m2 = eg.streamMessage(id: 2, stream: stream1, topic: 'beta', flags: []);
+      final m3 = eg.streamMessage(id: 3, stream: stream2, topic: 'gamma', flags: [MessageFlag.mentioned]);
+      final m4 = eg.dmMessage(id: 4, from: eg.otherUser, to: [eg.selfUser], flags: []);
+      final m5 = eg.streamMessage(id: 5, stream: stream2, topic: 'delta', flags: []);
+
+      prepare();
+      fillWithMessages([m1, m2, m3, m4, m5]);
+
+      final removedTopic = model.markNarrowAsReadLocally(TopicNarrow.ofMessage(m1));
+      check(removedTopic).deepEquals([m1.id]);
+      checkNotifiedOnce();
+      m1.flags.add(MessageFlag.read);
+      checkMatchesMessages([m1, m2, m3, m4, m5]);
+
+      final removedChannel = model.markNarrowAsReadLocally(ChannelNarrow(stream1.streamId));
+      check(removedChannel).deepEquals([m2.id]);
+      checkNotifiedOnce();
+      m2.flags.add(MessageFlag.read);
+      checkMatchesMessages([m1, m2, m3, m4, m5]);
+
+      final removedMentions = model.markNarrowAsReadLocally(const MentionsNarrow());
+      check(removedMentions).deepEquals([m3.id]);
+      checkNotifiedOnce();
+      m3.flags.add(MessageFlag.read);
+      checkMatchesMessages([m1, m2, m3, m4, m5]);
+
+      final dmNarrow = DmNarrow.ofMessage(m4, selfUserId: store.selfUserId);
+      final removedDm = model.markNarrowAsReadLocally(dmNarrow);
+      check(removedDm).deepEquals([m4.id]);
+      checkNotifiedOnce();
+      m4.flags.add(MessageFlag.read);
+      checkMatchesMessages([m1, m2, m3, m4, m5]);
+
+      model.oldUnreadsMissing = true;
+      // Bounded CombinedFeedNarrow keeps oldUnreadsMissing untouched
+      // and leaves messages above maxMessageId unread.
+      final m6 = eg.streamMessage(id: 6, stream: stream2, topic: 'delta', flags: []);
+      model.handleMessageEvent(eg.messageEvent(m6));
+      notifiedCount = 0;
+
+      final removedBounded = model.markNarrowAsReadLocally(
+        const CombinedFeedNarrow(),
+        maxMessageId: 5,
+      );
+      check(removedBounded).deepEquals([m5.id]);
+      check(model.oldUnreadsMissing).isTrue();
+      checkNotifiedOnce();
+      m5.flags.add(MessageFlag.read);
+      checkMatchesMessages([m1, m2, m3, m4, m5, m6]);
+
+      // Unbounded local CombinedFeedNarrow clears remaining known unreads
+      // while leaving oldUnreadsMissing true until server completion confirms
+      // handleAllMessagesReadSuccess().
+      final removedAll = model.markNarrowAsReadLocally(const CombinedFeedNarrow());
+      check(removedAll).deepEquals([m6.id]);
+      check(model.oldUnreadsMissing).isTrue();
+      checkNotifiedOnce();
+      m6.flags.add(MessageFlag.read);
+      checkMatchesMessages([m1, m2, m3, m4, m5, m6]);
+
+      model.handleAllMessagesReadSuccess();
+      check(model.oldUnreadsMissing).isFalse();
+      checkNotifiedOnce();
+    });
+
+    test('markNarrowAsReadLocally respects minExclusiveMessageId lower bound', () {
+      final stream = eg.stream(streamId: 10);
+      final m1 = eg.streamMessage(id: 10, stream: stream, topic: 'alpha', flags: []);
+      final m2 = eg.streamMessage(id: 20, stream: stream, topic: 'alpha', flags: []);
+      final m3 = eg.streamMessage(id: 30, stream: stream, topic: 'alpha', flags: []);
+
+      prepare();
+      fillWithMessages([m1, m2, m3]);
+
+      final removed = model.markNarrowAsReadLocally(
+        TopicNarrow.ofMessage(m1),
+        minExclusiveMessageId: 10,
+        maxMessageId: 20,
+      );
+      check(removed).deepEquals([m2.id]);
+      checkNotifiedOnce();
+      m2.flags.add(MessageFlag.read);
+      checkMatchesMessages([m1, m2, m3]);
+    });
+  });
 }

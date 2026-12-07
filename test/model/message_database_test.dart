@@ -167,6 +167,7 @@ void main() {
         'idx_sr_message',
         'idx_ss_message',
         'idx_server_event_batches_account_id',
+        'idx_pending_mark_read_narrows_account_id',
       });
 
       final smSql = (await db.customSelect(
@@ -1090,6 +1091,237 @@ void main() {
       await db.transaction(() => deleteMessagesFromDb(db, accountId: eg.selfAccount.id, messageIds: [91]));
       final ftsCountRow = await db.customSelect('SELECT COUNT(*) AS c FROM stored_message_fts').getSingle();
       check(ftsCountRow.read<int>('c')).equals(1);
+    });
+  });
+
+  group('pending mark-as-read tables lifecycle and identity safety', () {
+    test('ensureAccount clears pending mark-read rows on identity mismatch, but preserves them on format/poison cache wipe', () async {
+      final db = MessageDatabase(NativeDatabase.memory(setup: configureMessageDbPragmas));
+      addTearDown(db.close);
+
+      final realm = Uri.parse('https://chat.example.org');
+      await db.into(db.messageDbAccounts).insert(MessageDbAccountsCompanion.insert(
+        accountId: const Value(1),
+        realmUrl: realm.toString(),
+        userId: 100,
+        formatVersion: MessageDatabase.currentFormatVersion,
+        epoch: 1,
+        appliedThroughEventId: const Value(null), // poisoned watermark
+        eventHighWater: 500,
+      ));
+      await db.transaction(() async {
+        await db.insertPendingMarkReadIdsInTxn(1, [42, 43]);
+        await db.insertPendingMarkReadNarrowInTxn(
+          1,
+          kind: 'topic',
+          channelId: 10,
+          topic: 'general',
+          withMessageId: 99,
+          maxMessageId: 500,
+        );
+      });
+
+      // Poisoned watermark for the SAME identity wipes message cache but preserves pending mark-read rows!
+      check(await db.ensureAccount(accountId: 1, realmUrl: realm, userId: 100)).isNull();
+      final preserved = await db.transaction(() => db.loadPendingMarkReadInTxn(1));
+      check(preserved.messageIds).deepEquals([42, 43]);
+      check(preserved.narrows).single
+        ..has((r) => r.kind, 'kind').equals('topic')
+        ..has((r) => r.withMessageId, 'withMessageId').equals(99)
+        ..has((r) => r.maxMessageId, 'maxMessageId').equals(500);
+
+      // Re-insert account metadata for userId 100, then call ensureAccount with a DIFFERENT userId 101:
+      // identity mismatch MUST clear pending mark-read rows so they never cross accounts!
+      await db.into(db.messageDbAccounts).insert(MessageDbAccountsCompanion.insert(
+        accountId: const Value(1),
+        realmUrl: realm.toString(),
+        userId: 100,
+        formatVersion: MessageDatabase.currentFormatVersion,
+        epoch: 1,
+        appliedThroughEventId: const Value(10),
+        eventHighWater: 500,
+      ));
+      check(await db.ensureAccount(accountId: 1, realmUrl: realm, userId: 101)).isNull();
+      final afterMismatch = await db.transaction(() => db.loadPendingMarkReadInTxn(1));
+      check(afterMismatch.messageIds).isEmpty();
+      check(afterMismatch.narrows).isEmpty();
+    });
+
+    test('wipeAllMessageCache preserves pending mark-read rows, while purgeAccount and sweepOrphanAccounts remove them', () async {
+      final db = MessageDatabase(NativeDatabase.memory(setup: configureMessageDbPragmas));
+      addTearDown(db.close);
+
+      await db.transaction(() async {
+        await db.insertPendingMarkReadIdsInTxn(1, [101]);
+        await db.insertPendingMarkReadNarrowInTxn(1, kind: 'combined', maxMessageId: 150);
+        await db.insertPendingMarkReadIdsInTxn(2, [201]);
+        await db.insertPendingMarkReadNarrowInTxn(2, kind: 'mentions', maxMessageId: 250);
+        await db.insertPendingMarkReadIdsInTxn(3, [301]);
+      });
+
+      // Turning off message caching (wipeAllMessageCache) preserves pending outbound reads.
+      await db.wipeAllMessageCache();
+      check((await db.transaction(() => db.loadPendingMarkReadInTxn(1))).messageIds).deepEquals([101]);
+      check((await db.transaction(() => db.loadPendingMarkReadInTxn(1))).narrows).length.equals(1);
+
+      // Logging out account 1 (purgeAccount) clears all pending rows for account 1 only.
+      await db.purgeAccount(1);
+      check((await db.transaction(() => db.loadPendingMarkReadInTxn(1))).messageIds).isEmpty();
+      check((await db.transaction(() => db.loadPendingMarkReadInTxn(1))).narrows).isEmpty();
+      check((await db.transaction(() => db.loadPendingMarkReadInTxn(2))).messageIds).deepEquals([201]);
+
+      // sweepOrphanAccounts({2}) removes orphan account 3 while keeping live account 2.
+      await db.sweepOrphanAccounts({2});
+      check((await db.transaction(() => db.loadPendingMarkReadInTxn(2))).messageIds).deepEquals([201]);
+      check((await db.transaction(() => db.loadPendingMarkReadInTxn(2))).narrows).length.equals(1);
+      check((await db.transaction(() => db.loadPendingMarkReadInTxn(3))).messageIds).isEmpty();
+
+      // sweepOrphanAccounts({}) removes everything when no accounts remain.
+      await db.sweepOrphanAccounts({});
+      check((await db.transaction(() => db.loadPendingMarkReadInTxn(2))).messageIds).isEmpty();
+      check((await db.transaction(() => db.loadPendingMarkReadInTxn(2))).narrows).isEmpty();
+    });
+
+    test('loadPendingMarkReadInTxn strictly purges mismatched or anonymous rows and prunes sent-overlay rows only when read events are stored', () async {
+      final db = MessageDatabase(NativeDatabase.memory(setup: configureMessageDbPragmas));
+      addTearDown(db.close);
+
+      final realmA = Uri.parse('https://a.example.org');
+      final realmB = Uri.parse('https://b.example.org');
+
+      // Seed rows with no message_db_accounts entry (simulating messageDatabase: false),
+      // including an anonymous legacy row (realm_url: '', user_id: 0).
+      late int narrowRowId;
+      await db.transaction(() async {
+        await db.insertPendingMarkReadIdsInTxn(1, [50, 51], realmUrl: realmA, userId: 10);
+        await db.insertPendingMarkReadIdsInTxn(1, [99]); // anonymous legacy row
+        narrowRowId = await db.insertPendingMarkReadNarrowInTxn(
+          1,
+          realmUrl: realmA,
+          userId: 10,
+          kind: 'combined',
+          maxMessageId: 51,
+        );
+      });
+
+      // Loading with realmA/user10 keeps [50, 51] and purges the anonymous row [99]!
+      final strictSameLoad = await db.transaction(() => db.loadPendingMarkReadInTxn(
+        1,
+        realmUrl: realmA,
+        userId: 10,
+      ));
+      check(strictSameLoad.messageIds).deepEquals([50, 51]);
+
+      // Loading with a different realmUrl purges ALL rows for account 1!
+      final mismatchedLoad = await db.transaction(() => db.loadPendingMarkReadInTxn(
+        1,
+        realmUrl: realmB,
+        userId: 10,
+      ));
+      check(mismatchedLoad.messageIds).isEmpty();
+      check(mismatchedLoad.narrows).isEmpty();
+
+      // Re-seed for realmA/user10 and mark ID 50 + narrow as sent at event ID 100 on queue q1.
+      await db.transaction(() async {
+        await db.insertPendingMarkReadIdsInTxn(1, [50, 51], realmUrl: realmA, userId: 10);
+        narrowRowId = await db.insertPendingMarkReadNarrowInTxn(
+          1,
+          realmUrl: realmA,
+          userId: 10,
+          kind: 'combined',
+          maxMessageId: 51,
+        );
+        await db.markPendingMarkReadIdsSentInTxn(
+          1,
+          [50],
+          queueId: 'q1',
+          sentAfterEventId: 100,
+        );
+        await db.markPendingMarkReadNarrowSentInTxn(
+          1,
+          narrowRowId,
+          queueId: 'q1',
+          sentAfterEventId: 100,
+        );
+      });
+
+      // Storing an UNRELATED event batch (e.g. reaction/message event 101 without add-read)
+      // must NOT delete the sent-overlay rows!
+      await db.transaction(() => db.pruneSentPendingMarkReadFromStoredEventsInTxn(
+        1,
+        queueId: 'q1',
+        committedEventId: 101,
+        persistedEventData: Uint8List.fromList(utf8.encode(jsonEncode([
+          {'id': 101, 'type': 'presence'},
+        ]))),
+      ));
+      final afterUnrelated = await db.transaction(() => db.loadPendingMarkReadInTxn(
+        1,
+        realmUrl: realmA,
+        userId: 10,
+        persistedQueueId: 'q1',
+      ));
+      check(afterUnrelated.messageIds).deepEquals([51]);
+      check(afterUnrelated.sentOverlayMessageIds).deepEquals([50]);
+      check(afterUnrelated.narrows).single.has((r) => r.isSentOverlayOnly, 'isSentOverlayOnly').isTrue();
+
+      // Same-queue sent-overlay rows remain until a fresh snapshot on a new queue
+      // (so event-log truncation or unrelated read events never drop them early),
+      // while a stored `remove read` event invalidates explicit-ID sent rows!
+      await db.transaction(() => db.pruneSentPendingMarkReadFromStoredEventsInTxn(
+        1,
+        queueId: 'q1',
+        committedEventId: 102,
+        persistedEventData: Uint8List.fromList(utf8.encode(jsonEncode([
+          {'id': 102, 'type': 'update_message_flags', 'op': 'add', 'flag': 'read', 'messages': [50], 'all': false},
+        ]))),
+      ));
+      final afterAddReadEvent = await db.transaction(() => db.loadPendingMarkReadInTxn(
+        1,
+        realmUrl: realmA,
+        userId: 10,
+        persistedQueueId: 'q1',
+      ));
+      check(afterAddReadEvent.messageIds).deepEquals([51]);
+      check(afterAddReadEvent.sentOverlayMessageIds).deepEquals([50]);
+      check(afterAddReadEvent.narrows).single.has((r) => r.isSentOverlayOnly, 'isSentOverlayOnly').isTrue();
+
+      // A stored `remove read` event for ID 50 deletes its sent-overlay ID row,
+      // and storing a fresh snapshot on a new queue `q2` prunes the old queue's
+      // narrow sent-overlay row while preserving same-queue `q2` rows!
+      await db.transaction(() async {
+        await db.pruneSentPendingMarkReadFromStoredEventsInTxn(
+          1,
+          queueId: 'q1',
+          committedEventId: 103,
+          persistedEventData: Uint8List.fromList(utf8.encode(jsonEncode([
+            {'id': 103, 'type': 'update_message_flags', 'op': 'remove', 'flag': 'read', 'messages': [50]},
+          ]))),
+        );
+      });
+      final afterRemoveRead = await db.transaction(() => db.loadPendingMarkReadInTxn(
+        1,
+        realmUrl: realmA,
+        userId: 10,
+        persistedQueueId: 'q1',
+      ));
+      check(afterRemoveRead.sentOverlayMessageIds).isEmpty();
+
+      await db.transaction(() => db.pruneSentPendingMarkReadFromStoredEventsInTxn(
+        1,
+        queueId: 'q2',
+        committedEventId: 200,
+        snapshotStored: true,
+      ));
+      final afterNewSnapshot = await db.transaction(() => db.loadPendingMarkReadInTxn(
+        1,
+        realmUrl: realmA,
+        userId: 10,
+        persistedQueueId: 'q2',
+      ));
+      check(afterNewSnapshot.messageIds).deepEquals([51]);
+      check(afterNewSnapshot.sentOverlayMessageIds).isEmpty();
+      check(afterNewSnapshot.narrows).isEmpty();
     });
   });
 }

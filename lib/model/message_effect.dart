@@ -87,6 +87,7 @@ final class ContentEffect extends MessageEffect {
   const ContentEffect({
     required this.messageId,
     required this.flags,
+    this.preserveExistingReadInDb = false,
     this.editState,
     this.renderedContent,
     this.isMeMessage,
@@ -94,6 +95,11 @@ final class ContentEffect extends MessageEffect {
 
   final int messageId;
   final List<MessageFlag> flags;
+
+  /// When true, applying this effect to SQLite preserves `StoredMessageFlags.read`
+  /// if the stored row already had `read` set (e.g. from an earlier queued
+  /// narrow mark-as-read transaction on the serialized writer FIFO).
+  final bool preserveExistingReadInDb;
   final MessageEditState? editState;
   final String? renderedContent;
   final bool? isMeMessage;
@@ -101,7 +107,13 @@ final class ContentEffect extends MessageEffect {
   @override
   void applyToMessage(Message message) {
     if (message.id != messageId) return;
-    message.flags = flags;
+    if (preserveExistingReadInDb
+        && message.flags.contains(MessageFlag.read)
+        && !flags.contains(MessageFlag.read)) {
+      message.flags = [...flags, MessageFlag.read];
+    } else {
+      message.flags = flags;
+    }
     if (editState != null) {
       message.editState = editState!;
     }

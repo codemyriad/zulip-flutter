@@ -12,8 +12,10 @@ import 'package:zulip/api/exception.dart';
 import 'package:zulip/api/model/events.dart';
 import 'package:zulip/api/model/initial_snapshot.dart';
 import 'package:zulip/api/model/model.dart';
+import 'package:zulip/api/model/narrow.dart';
 import 'package:zulip/api/model/submessage.dart';
 import 'package:zulip/api/route/messages.dart';
+import 'package:zulip/model/binding.dart';
 import 'package:zulip/model/message.dart';
 import 'package:zulip/model/message_list.dart';
 import 'package:zulip/model/narrow.dart';
@@ -2688,6 +2690,677 @@ void main() {
       store.dispose();
       async.elapse(Duration.zero);
       check(async.pendingTimers).isEmpty();
+    }));
+
+    test('marks messages read locally immediately while offline and syncs when connectivity recovers', () => awaitFakeAsync((async) async {
+      testBinding.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(testBinding.reset);
+
+      final stream = eg.stream();
+      final m1 = eg.streamMessage(id: 10, stream: stream, topic: 'offline', flags: []);
+      final m2 = eg.streamMessage(id: 11, stream: stream, topic: 'offline', flags: []);
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        streams: [stream],
+        subscriptions: [eg.subscription(stream)],
+        unreadMsgs: eg.unreadMsgs(channels: [
+          eg.unreadChannelMsgs(
+            streamId: stream.streamId,
+            topic: 'offline',
+            unreadMessageIds: [m1.id, m2.id],
+          ),
+        ]),
+      ));
+      addTearDown(store.dispose);
+      // Allow ConnectivityMonitor initial recheck to establish offline baseline.
+      store.connectivityMonitor;
+      async.flushMicrotasks();
+
+      await store.addMessages([m1, m2]);
+      check(store.unreads.isUnread(m1.id)).equals(true);
+      check(store.messages[m1.id]!.flags).not((it) => it.contains(MessageFlag.read));
+
+      final connection = store.connection as FakeApiConnection;
+      store.markReadFromScroll([m1.id]);
+
+      // Marked as read locally right away without sending any network request while offline.
+      check(store.unreads.isUnread(m1.id)).equals(false);
+      check(store.unreads.isUnread(m2.id)).equals(true);
+      check(store.messages[m1.id]!.flags).contains(MessageFlag.read);
+      async.elapse(const Duration(seconds: 5));
+      check(connection.takeRequests()).isEmpty();
+
+      // Reconnecting wakes the flush loop and sends the queued read flag to the server.
+      connection.prepare(json: UpdateMessageFlagsResult(messages: [m1.id]).toJson());
+      testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+      async.elapse(Duration.zero);
+      checkUpdateFlagsRequest(connection.takeRequests().single, [m1.id]);
+
+      // Drain debounce and ConnectivityMonitor cooldown timers.
+      async.elapse(const Duration(seconds: 10));
+    }));
+
+    test('markNarrowAsReadAndQueue resolves complete unreads to exact message IDs and syncs on reconnect', () => awaitFakeAsync((async) async {
+      testBinding.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(testBinding.reset);
+
+      final stream = eg.stream();
+      final m1 = eg.streamMessage(id: 21, stream: stream, topic: 'offline', flags: [MessageFlag.read]);
+      final m2 = eg.streamMessage(id: 22, stream: stream, topic: 'offline', flags: [MessageFlag.read]);
+      final other = eg.streamMessage(id: 23, stream: stream, topic: 'other', flags: [MessageFlag.read]);
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        streams: [stream],
+        subscriptions: [eg.subscription(stream)],
+        unreadMsgs: eg.unreadMsgs(channels: [
+          eg.unreadChannelMsgs(
+            streamId: stream.streamId,
+            topic: 'offline',
+            unreadMessageIds: [m1.id, m2.id],
+          ),
+          eg.unreadChannelMsgs(
+            streamId: stream.streamId,
+            topic: 'other',
+            unreadMessageIds: [other.id],
+          ),
+        ]),
+      ));
+      addTearDown(store.dispose);
+      store.connectivityMonitor;
+      async.flushMicrotasks();
+
+      final ticket = store.openFetchTicket(channelId: stream.streamId);
+      store.reconcileMessages([
+        eg.streamMessage(id: 21, stream: stream, topic: 'offline', flags: []),
+        eg.streamMessage(id: 22, stream: stream, topic: 'offline', flags: []),
+        eg.streamMessage(id: 23, stream: stream, topic: 'other', flags: []),
+      ], ticket: ticket);
+      store.closeFetchTicket(ticket);
+
+      final connection = store.connection as FakeApiConnection;
+      store.markNarrowAsReadAndQueue(TopicNarrow(stream.streamId, eg.t('offline')));
+
+      check(store.unreads.countInTopicNarrow(stream.streamId, eg.t('offline'))).equals(0);
+      check(store.unreads.countInTopicNarrow(stream.streamId, eg.t('other'))).equals(1);
+      check(store.messages[m1.id]!.flags).contains(MessageFlag.read);
+      check(store.messages[m2.id]!.flags).contains(MessageFlag.read);
+      check(store.messages[other.id]!.flags).not((it) => it.contains(MessageFlag.read));
+      check(connection.takeRequests()).isEmpty();
+
+      connection.prepare(json: UpdateMessageFlagsResult(messages: [m1.id, m2.id]).toJson());
+      testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+      async.elapse(Duration.zero);
+      checkUpdateFlagsRequest(connection.takeRequests().single, [m1.id, m2.id]);
+      async.elapse(const Duration(seconds: 10));
+    }));
+
+    test('queued bounded narrow walks backwards from maxMessageId so newer server messages are never marked read', () => awaitFakeAsync((async) async {
+      testBinding.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(testBinding.reset);
+
+      final stream = eg.stream(streamId: 30);
+      final mOld = eg.streamMessage(id: 90, stream: stream, topic: 'cutoff', flags: []);
+      final mAtCutoff = eg.streamMessage(id: 100, stream: stream, topic: 'cutoff', flags: []);
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        maxMessageId: 100,
+        streams: [stream],
+        subscriptions: [eg.subscription(stream)],
+        unreadMsgs: eg.unreadMsgs(
+          oldUnreadsMissing: true,
+          channels: [
+            eg.unreadChannelMsgs(
+              streamId: stream.streamId,
+              topic: 'cutoff',
+              unreadMessageIds: [mOld.id, mAtCutoff.id],
+            ),
+          ],
+        ),
+      ));
+      addTearDown(store.dispose);
+      store.connectivityMonitor;
+      async.flushMicrotasks();
+
+      final topicNarrow = TopicNarrow(stream.streamId, eg.t('cutoff'), with_: 95);
+      store.markNarrowAsReadAndQueue(topicNarrow, maxMessageId: 100);
+
+      // While offline, a new message 110 arrives on the server (simulated on reconnect before flush).
+      final mNewer = eg.streamMessage(id: 110, stream: stream, topic: 'cutoff', flags: []);
+      await store.handleEvent(eg.messageEvent(mNewer));
+      check(store.unreads.isUnread(mNewer.id)).equals(true);
+      check(store.unreads.isUnread(mOld.id)).equals(null); // oldUnreadsMissing
+      check(store.unreads.countInNarrow(topicNarrow)).equals(1); // only mNewer!
+
+      final connection = store.connection as FakeApiConnection;
+      // First batch walks backwards from 100 (num_before=1000, num_after=0, include_anchor=true)
+      // and stops midway at firstProcessedId=95 (foundOldest: false), then second batch walks backwards from 94!
+      connection.prepare(json: UpdateMessageFlagsForNarrowResult(
+        processedCount: 1,
+        updatedCount: 1,
+        firstProcessedId: 95,
+        lastProcessedId: 100,
+        foundOldest: false,
+        foundNewest: false,
+      ).toJson());
+      connection.prepare(json: UpdateMessageFlagsForNarrowResult(
+        processedCount: 1,
+        updatedCount: 1,
+        firstProcessedId: 90,
+        lastProcessedId: 90,
+        foundOldest: true,
+        foundNewest: false,
+      ).toJson());
+
+      testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+      async.elapse(Duration.zero);
+
+      final reqs = connection.takeRequests();
+      check(reqs).length.equals(2);
+      final expectedApiNarrow = jsonEncode(resolveApiNarrowForServer(
+        topicNarrow.apiEncode()..add(ApiNarrowIs(IsOperand.unread)),
+        connection.zulipFeatureLevel!,
+      ));
+      check(reqs[0]).isA<http.Request>()
+        ..url.path.equals('/api/v1/messages/flags/narrow')
+        ..bodyFields.deepEquals({
+          'anchor': '100',
+          'include_anchor': 'true',
+          'num_before': '1000',
+          'num_after': '0',
+          'narrow': expectedApiNarrow,
+          'op': 'add',
+          'flag': 'read',
+        });
+      check(reqs[1]).isA<http.Request>()
+        ..url.path.equals('/api/v1/messages/flags/narrow')
+        ..bodyFields.deepEquals({
+          'anchor': '94',
+          'include_anchor': 'true',
+          'num_before': '1000',
+          'num_after': '0',
+          'narrow': expectedApiNarrow,
+          'op': 'add',
+          'flag': 'read',
+        });
+      // mNewer (110 > 100) was untouched!
+      check(store.unreads.isUnread(mNewer.id)).equals(true);
+      async.elapse(const Duration(seconds: 10));
+    }));
+
+    test('queued CombinedFeedNarrow with oldUnreadsMissing clears oldUnreadsMissing on completion and does not mark newer in-flight fetches read', () => awaitFakeAsync((async) async {
+      testBinding.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(testBinding.reset);
+
+      final stream = eg.stream(streamId: 31);
+      final m1 = eg.streamMessage(id: 100, stream: stream, topic: 't', flags: []);
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        maxMessageId: 100,
+        streams: [stream],
+        subscriptions: [eg.subscription(stream)],
+        unreadMsgs: eg.unreadMsgs(
+          oldUnreadsMissing: true,
+          channels: [
+            eg.unreadChannelMsgs(
+              streamId: stream.streamId,
+              topic: 't',
+              unreadMessageIds: [m1.id],
+            ),
+          ],
+        ),
+      ));
+      addTearDown(store.dispose);
+      store.connectivityMonitor;
+      async.flushMicrotasks();
+
+      // Open a fetch ticket BEFORE tapping mark-all-as-read, simulating an in-flight fetch.
+      final inFlightTicket = store.openFetchTicket(channelId: stream.streamId);
+      store.markNarrowAsReadAndQueue(const CombinedFeedNarrow());
+
+      // While still unconfirmed by server, oldUnreadsMissing remains true.
+      check(store.unreads.oldUnreadsMissing).isTrue();
+      check(store.unreads.countInCombinedFeedNarrow()).equals(0);
+
+      // Reconcile the in-flight fetch containing m1 (100) and a newer message m2 (105):
+      // m1 must be marked read via FlagEffect, while m2 (> 100) must stay unread!
+      final m2Newer = eg.streamMessage(id: 105, stream: stream, topic: 't', flags: []);
+      store.reconcileMessages([
+        eg.streamMessage(id: 100, stream: stream, topic: 't', flags: []),
+        m2Newer,
+      ], ticket: inFlightTicket);
+      store.closeFetchTicket(inFlightTicket);
+      check(store.messages[100]!.flags).contains(MessageFlag.read);
+      check(store.messages[105]!.flags).not((it) => it.contains(MessageFlag.read));
+
+      // Complete the queued CombinedFeedNarrow on reconnect -> oldUnreadsMissing clears to false!
+      final connection = store.connection as FakeApiConnection;
+      connection.prepare(json: UpdateMessageFlagsForNarrowResult(
+        processedCount: 5,
+        updatedCount: 5,
+        firstProcessedId: 1,
+        lastProcessedId: 100,
+        foundOldest: true,
+        foundNewest: false,
+      ).toJson());
+      testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+      async.elapse(Duration.zero);
+
+      check(connection.takeRequests()).single.isA<http.Request>()
+        ..url.path.equals('/api/v1/messages/flags/narrow')
+        ..bodyFields['anchor'].equals('100')
+        ..bodyFields['num_before'].equals('1000')
+        ..bodyFields['num_after'].equals('0');
+      check(store.unreads.oldUnreadsMissing).isFalse();
+      async.elapse(const Duration(seconds: 10));
+    }));
+
+    test('MentionsNarrow and StarredMessagesNarrow remove RAM-matched messages from Unreads maps while KeywordSearchNarrow avoids local operator divergence', () => awaitFakeAsync((async) async {
+      testBinding.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(testBinding.reset);
+
+      final mutedChannel = eg.stream(streamId: 40);
+      final normalChannel = eg.stream(streamId: 41);
+      // Muted wildcard mention: in Unreads.streams, omitted from Unreads.mentions!
+      final mutedWildcard = eg.streamMessage(
+        id: 401,
+        stream: mutedChannel,
+        topic: 'muted-topic',
+        flags: [MessageFlag.streamWildcardMentioned],
+      );
+      final starredMsg = eg.streamMessage(
+        id: 402,
+        stream: normalChannel,
+        topic: 'stars',
+        flags: [MessageFlag.starred],
+      );
+      final searchOperatorMsg = eg.streamMessage(
+        id: 403,
+        stream: normalChannel,
+        topic: 'notes',
+        content: '<p>plain body without literal operator text</p>',
+        flags: [MessageFlag.starred],
+      );
+
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        maxMessageId: 403,
+        streams: [mutedChannel, normalChannel],
+        subscriptions: [
+          eg.subscription(mutedChannel, isMuted: true),
+          eg.subscription(normalChannel),
+        ],
+        starredMessages: [starredMsg.id, searchOperatorMsg.id],
+        unreadMsgs: eg.unreadMsgs(
+          channels: [
+            eg.unreadChannelMsgs(
+              streamId: mutedChannel.streamId,
+              topic: 'muted-topic',
+              unreadMessageIds: [mutedWildcard.id],
+            ),
+            eg.unreadChannelMsgs(
+              streamId: normalChannel.streamId,
+              topic: 'stars',
+              unreadMessageIds: [starredMsg.id],
+            ),
+            eg.unreadChannelMsgs(
+              streamId: normalChannel.streamId,
+              topic: 'notes',
+              unreadMessageIds: [searchOperatorMsg.id],
+            ),
+          ],
+          mentions: [], // muted wildcard mention omitted in snapshot
+        ),
+      ));
+      addTearDown(store.dispose);
+      store.connectivityMonitor;
+      async.flushMicrotasks();
+
+      final ticket = store.openFetchTicket();
+      store.reconcileMessages([mutedWildcard, starredMsg, searchOperatorMsg], ticket: ticket);
+      store.closeFetchTicket(ticket);
+
+      // Marking KeywordSearchNarrow('is:starred') must NOT locally mark starred
+      // messages whose body lacks 'is:starred', because KeywordSearchNarrow.apiEncode()
+      // sends a single [ApiNarrowSearch('is:starred')] full-text operand!
+      store.markNarrowAsReadAndQueue(KeywordSearchNarrow('is:starred'));
+      check(store.messages[searchOperatorMsg.id]!.flags).not((it) => it.contains(MessageFlag.read));
+      check(store.unreads.countInTopicNarrow(normalChannel.streamId, eg.t('notes'))).equals(1);
+
+      // Marking MentionsNarrow read locally clears mutedWildcard from both RAM flags AND Unreads topic count!
+      store.markNarrowAsReadAndQueue(const MentionsNarrow());
+      check(store.messages[mutedWildcard.id]!.flags).contains(MessageFlag.read);
+      check(store.unreads.countInTopicNarrow(mutedChannel.streamId, eg.t('muted-topic'))).equals(0);
+
+      // Marking StarredMessagesNarrow read locally clears starred messages from RAM flags AND Unreads topic count!
+      store.markNarrowAsReadAndQueue(const StarredMessagesNarrow());
+      check(store.messages[starredMsg.id]!.flags).contains(MessageFlag.read);
+      check(store.unreads.countInTopicNarrow(normalChannel.streamId, eg.t('stars'))).equals(0);
+    }));
+
+    test('markNarrowAsReadAndQueue respects explicit maxMessageId on complete-Unreads path and strictly bounds (anchorId, maxMessageId] on partial resume', () => awaitFakeAsync((async) async {
+      testBinding.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(testBinding.reset);
+
+      final stream = eg.stream(streamId: 45);
+      final m1 = eg.streamMessage(id: 10, stream: stream, topic: 'bounds', flags: []);
+      final m2 = eg.streamMessage(id: 20, stream: stream, topic: 'bounds', flags: []);
+      final m3 = eg.streamMessage(id: 30, stream: stream, topic: 'bounds', flags: []);
+      final m4 = eg.streamMessage(id: 40, stream: stream, topic: 'bounds', flags: []);
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        maxMessageId: 30,
+        streams: [stream],
+        subscriptions: [eg.subscription(stream)],
+        unreadMsgs: eg.unreadMsgs(channels: [
+          eg.unreadChannelMsgs(
+            streamId: stream.streamId,
+            topic: 'bounds',
+            unreadMessageIds: [m1.id, m2.id, m3.id],
+          ),
+        ]),
+      ));
+      addTearDown(store.dispose);
+      store.connectivityMonitor;
+      async.flushMicrotasks();
+
+      final narrow = TopicNarrow(stream.streamId, eg.t('bounds'));
+      // Complete-Unreads path with explicit maxMessageId=15 only marks m1 (10), leaving 20 and 30 unread!
+      store.markNarrowAsReadAndQueue(narrow, maxMessageId: 15);
+      check(store.unreads.isUnread(10)).equals(false);
+      check(store.unreads.isUnread(20)).equals(true);
+      check(store.unreads.isUnread(30)).equals(true);
+
+      // Partial-progress path with anchorId=20 only marks strictly above 20 up to 30, leaving 20 untouched!
+      store.markNarrowAsReadAndQueue(narrow, anchorId: 20, maxMessageId: 30);
+      check(store.unreads.isUnread(20)).equals(true);
+      check(store.unreads.isUnread(30)).equals(false);
+
+      // On reconnect, partial-progress narrow (20, 30] fetches forward from anchor=20 (never touching <= 20)
+      // and filters out any server messages > 30 (such as m4=40), then explicit ID [10] flushes cleanly.
+      final connection = store.connection as FakeApiConnection;
+      connection.prepare(json: GetMessagesResult(
+        anchor: 20,
+        foundNewest: true,
+        foundOldest: false,
+        foundAnchor: false,
+        historyLimited: false,
+        messages: [m3, m4],
+      ).toJson());
+      connection.prepare(json: UpdateMessageFlagsResult(messages: [30]).toJson());
+      connection.prepare(json: UpdateMessageFlagsResult(messages: [10]).toJson());
+      testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+      async.elapse(Duration.zero);
+
+      final reqs = connection.takeRequests();
+      check(reqs).length.equals(3);
+      check(reqs[0]).isA<http.Request>()
+        ..method.equals('GET')
+        ..url.path.equals('/api/v1/messages')
+        ..url.queryParameters['anchor'].equals('20')
+        ..url.queryParameters['include_anchor'].equals('false')
+        ..url.queryParameters['num_before'].equals('0')
+        ..url.queryParameters['num_after'].equals('1000');
+      checkUpdateFlagsRequest(reqs[1], [30]);
+      checkUpdateFlagsRequest(reqs[2], [10]);
+      async.elapse(const Duration(seconds: 10));
+    }));
+
+    test('repeated markReadFromScroll while offline skips IDs already queued without redundant notifications', () => awaitFakeAsync((async) async {
+      testBinding.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(testBinding.reset);
+
+      final stream = eg.stream(streamId: 46);
+      final m1 = eg.streamMessage(id: 50, stream: stream, topic: 'dedup', flags: []);
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        maxMessageId: 50,
+        streams: [stream],
+        subscriptions: [eg.subscription(stream)],
+        unreadMsgs: eg.unreadMsgs(channels: [
+          eg.unreadChannelMsgs(
+            streamId: stream.streamId,
+            topic: 'dedup',
+            unreadMessageIds: [m1.id],
+          ),
+        ]),
+      ));
+      addTearDown(store.dispose);
+      store.connectivityMonitor;
+      async.flushMicrotasks();
+      await store.addMessage(m1);
+
+      var unreadsNotifications = 0;
+      store.unreads.addListener(() => unreadsNotifications++);
+
+      store.markReadFromScroll([m1.id]);
+      check(unreadsNotifications).equals(1);
+      final seqAfterFirst = store.debugRaceBuffer.seq;
+
+      // Calling markReadFromScroll repeatedly while m1 is still in the offline queue
+      // must be a complete no-op (no duplicate RaceBuffer effects or Unreads notifications).
+      store.markReadFromScroll([m1.id]);
+      store.markReadFromScroll([m1.id]);
+      check(unreadsNotifications).equals(1);
+      check(store.debugRaceBuffer.seq).equals(seqAfterFirst);
+    }));
+
+    test('drops narrow task on permanent 4xx error and proceeds to queued scroll IDs', () => awaitFakeAsync((async) async {
+      testBinding.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(testBinding.reset);
+
+      final stream = eg.stream(streamId: 47);
+      final m1 = eg.streamMessage(id: 60, stream: stream, topic: 'drop', flags: []);
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        maxMessageId: 60,
+        streams: [stream],
+        subscriptions: [eg.subscription(stream)],
+        unreadMsgs: eg.unreadMsgs(
+          oldUnreadsMissing: true,
+          channels: [
+            eg.unreadChannelMsgs(
+              streamId: stream.streamId,
+              topic: 'drop',
+              unreadMessageIds: [m1.id],
+            ),
+          ],
+        ),
+      ));
+      addTearDown(store.dispose);
+      store.connectivityMonitor;
+      async.flushMicrotasks();
+      await store.addMessage(m1);
+
+      store.markNarrowAsReadAndQueue(ChannelNarrow(stream.streamId));
+      store.markReadFromScroll([999]); // explicit scroll ID wont match read message, so add unread m2:
+      final m2 = eg.streamMessage(id: 61, stream: stream, topic: 'drop2', flags: []);
+      await store.addMessage(m2);
+      store.markReadFromScroll([m2.id]);
+
+      final connection = store.connection as FakeApiConnection;
+      connection.prepare(apiException: eg.apiBadRequest(message: 'Invalid channel'));
+      connection.prepare(json: UpdateMessageFlagsResult(messages: [m2.id]).toJson());
+      testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+      async.elapse(Duration.zero);
+
+      final reqs = connection.takeRequests();
+      check(reqs).length.equals(2);
+      check(reqs[0].url.path).equals('/api/v1/messages/flags/narrow');
+      checkUpdateFlagsRequest(reqs[1], [m2.id]);
+      async.elapse(const Duration(seconds: 10));
+    }));
+
+    test('pending narrow: exclude unread-marked ID', () => awaitFakeAsync((async) async {
+      testBinding.connectivityResult = const [ConnectivityResult.none];
+      addTearDown(testBinding.reset);
+
+      final stream = eg.stream(streamId: 48);
+      final m1 = eg.streamMessage(id: 70, stream: stream, topic: 'excl', flags: []);
+      final m2 = eg.streamMessage(id: 71, stream: stream, topic: 'excl', flags: []);
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        maxMessageId: 71,
+        streams: [stream],
+        subscriptions: [eg.subscription(stream)],
+        unreadMsgs: eg.unreadMsgs(
+          oldUnreadsMissing: true,
+          channels: [
+            eg.unreadChannelMsgs(
+              streamId: stream.streamId,
+              topic: 'excl',
+              unreadMessageIds: [m1.id, m2.id],
+            ),
+          ],
+        ),
+      ));
+      addTearDown(store.dispose);
+      store.connectivityMonitor;
+      async.flushMicrotasks();
+      await store.addMessages([m1, m2]);
+
+      final narrow = TopicNarrow(stream.streamId, eg.t('excl'));
+      store.markNarrowAsReadAndQueue(narrow);
+      check(store.unreads.countInTopicNarrow(stream.streamId, eg.t('excl'))).equals(0);
+      check(store.messages[m1.id]!.flags).contains(MessageFlag.read);
+      check(store.messages[m2.id]!.flags).contains(MessageFlag.read);
+
+      // Before reconnecting, an event marks m2 unread again!
+      await store.handleEvent(UpdateMessageFlagsRemoveEvent(
+        id: 2,
+        flag: MessageFlag.read,
+        messages: [m2.id],
+        messageDetails: {
+          m2.id: UpdateMessageFlagsMessageDetail(
+            type: MessageType.stream,
+            mentioned: false,
+            streamId: stream.streamId,
+            topic: eg.t('excl'),
+            userIds: null,
+          ),
+        },
+      ));
+      check(store.unreads.isUnread(m2.id)).equals(true);
+      check(store.messages[m2.id]!.flags).not((it) => it.contains(MessageFlag.read));
+
+      // On reconnect, the queued narrow pages via GET /messages and excludes m2,
+      // sending updateMessageFlags ONLY for [m1.id]!
+      final connection = store.connection as FakeApiConnection;
+      connection.prepare(json: GetMessagesResult(
+        anchor: 0,
+        foundNewest: true,
+        foundOldest: true,
+        foundAnchor: false,
+        historyLimited: false,
+        messages: [m1, m2],
+      ).toJson());
+      connection.prepare(json: UpdateMessageFlagsResult(messages: [m1.id]).toJson());
+      testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+      async.elapse(Duration.zero);
+
+      final reqs = connection.takeRequests();
+      check(reqs).length.equals(2);
+      check(reqs[0].url.path).equals('/api/v1/messages');
+      checkUpdateFlagsRequest(reqs[1], [m1.id]);
+      check(store.unreads.isUnread(m2.id)).equals(true);
+      async.elapse(const Duration(seconds: 10));
+    }));
+
+    test('completed narrow: promote moved-out ID before add-read event', () => awaitFakeAsync((async) async {
+      final stream = eg.stream(streamId: 49);
+      final m1 = eg.streamMessage(id: 80, stream: stream, topic: 'orig', flags: []);
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        maxMessageId: 80,
+        streams: [stream],
+        subscriptions: [eg.subscription(stream)],
+        unreadMsgs: eg.unreadMsgs(
+          oldUnreadsMissing: true,
+          channels: [
+            eg.unreadChannelMsgs(
+              streamId: stream.streamId,
+              topic: 'orig',
+              unreadMessageIds: [m1.id],
+            ),
+          ],
+        ),
+      ));
+      addTearDown(store.dispose);
+      await store.addMessage(m1);
+
+      final connection = store.connection as FakeApiConnection;
+      // Server returned 0 updated for /messages/flags/narrow because m1 had just moved on the server!
+      connection.prepare(json: UpdateMessageFlagsForNarrowResult(
+        processedCount: 0,
+        updatedCount: 0,
+        firstProcessedId: null,
+        lastProcessedId: null,
+        foundOldest: true,
+        foundNewest: true,
+      ).toJson());
+      store.markNarrowAsReadAndQueue(TopicNarrow(stream.streamId, eg.t('orig')));
+      async.elapse(Duration.zero);
+      check(connection.takeRequests().single.url.path)
+        .equals('/api/v1/messages/flags/narrow');
+
+      // Now the move event arrives (with no `add read` event for m1): m1 is
+      // promoted from `_recentlyCompletedMarkReadNarrows` to explicit ID send!
+      connection.prepare(json: UpdateMessageFlagsResult(messages: [m1.id]).toJson());
+      await store.handleEvent(eg.updateMessageEventMoveFrom(
+        origMessages: [m1],
+        newTopicStr: 'moved',
+      ));
+      async.elapse(Duration.zero);
+
+      final reqs = connection.takeRequests();
+      check(reqs).length.equals(1);
+      checkUpdateFlagsRequest(reqs.single, [m1.id]);
+      async.elapse(const Duration(seconds: 10));
+    }));
+
+    test('re-queued ID during in-flight send: send second request', () => awaitFakeAsync((async) async {
+      final stream = eg.stream(streamId: 50);
+      final m1 = eg.streamMessage(id: 90, stream: stream, topic: 'inflight', flags: []);
+      final store = eg.store(initialSnapshot: eg.initialSnapshot(
+        maxMessageId: 90,
+        streams: [stream],
+        subscriptions: [eg.subscription(stream)],
+        unreadMsgs: eg.unreadMsgs(channels: [
+          eg.unreadChannelMsgs(
+            streamId: stream.streamId,
+            topic: 'inflight',
+            unreadMessageIds: [m1.id],
+          ),
+        ]),
+      ));
+      addTearDown(store.dispose);
+      await store.addMessage(m1);
+
+      final connection = store.connection as FakeApiConnection;
+      // First HTTP mark-read request takes 200ms.
+      connection.prepare(
+        delay: const Duration(milliseconds: 200),
+        json: UpdateMessageFlagsResult(messages: [m1.id]).toJson(),
+      );
+      store.markReadFromScroll([m1.id]);
+      async.elapse(const Duration(milliseconds: 50));
+
+      // While request #1 is in flight, a `remove read` event marks m1 unread,
+      // and the user immediately reads m1 again!
+      await store.handleEvent(UpdateMessageFlagsRemoveEvent(
+        id: 2,
+        flag: MessageFlag.read,
+        messages: [m1.id],
+        messageDetails: {
+          m1.id: UpdateMessageFlagsMessageDetail(
+            type: MessageType.stream,
+            mentioned: false,
+            streamId: stream.streamId,
+            topic: eg.t('inflight'),
+            userIds: null,
+          ),
+        },
+      ));
+      store.markReadFromScroll([m1.id]);
+
+      // Prepare response for the second HTTP request after request #1 + 500ms debounce!
+      connection.prepare(json: UpdateMessageFlagsResult(messages: [m1.id]).toJson());
+      async.elapse(const Duration(milliseconds: 800));
+
+      final reqs = connection.takeRequests();
+      check(reqs).length.equals(2);
+      checkUpdateFlagsRequest(reqs[0], [m1.id]);
+      checkUpdateFlagsRequest(reqs[1], [m1.id]);
+      async.elapse(const Duration(seconds: 10));
     }));
   });
 }

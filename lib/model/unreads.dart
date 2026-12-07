@@ -276,6 +276,11 @@ class Unreads extends PerAccountStoreBase with ChangeNotifier {
     }
   }
 
+  /// Message IDs marked read locally in this session whose server confirmation
+  /// (`add read` event) has not arrived yet, so content edits on those IDs do
+  /// not re-add them to [mentions].
+  final Set<int> _locallyMarkedReadIds = {};
+
   /// The unread state for [messageId], or null if unknown.
   ///
   /// May be unknown only if [oldUnreadsMissing].
@@ -317,8 +322,10 @@ class Unreads extends PerAccountStoreBase with ChangeNotifier {
     final bool isMentioned = event.flags.any((flag) => flag.isMentionFlag);
 
     // We expect the event's 'read' flag to be boring,
-    // matching the message's local unread state.
-    final bool isRead = event.flags.contains(MessageFlag.read);
+    // matching the message's local unread state (unless the message was marked
+    // read locally while offline or queued).
+    final bool isRead = event.flags.contains(MessageFlag.read)
+      || _locallyMarkedReadIds.contains(messageId);
     assert(() {
       final isUnreadLocally = isUnread(messageId);
       final isUnreadInEvent = !isRead;
@@ -404,6 +411,7 @@ class Unreads extends PerAccountStoreBase with ChangeNotifier {
 
   void handleDeleteMessageEvent(DeleteMessageEvent event) {
     mentions.removeAll(event.messageIds);
+    _locallyMarkedReadIds.removeAll(event.messageIds);
     switch (event.messageType) {
       case MessageType.stream:
         // All the messages are in [event.streamId] and [event.topic],
@@ -463,16 +471,19 @@ class Unreads extends PerAccountStoreBase with ChangeNotifier {
               streams.clear();
               dms.clear();
               mentions.clear();
+              _locallyMarkedReadIds.clear();
               oldUnreadsMissing = false;
             } else {
               final messageIds = event.messages;
               mentions.removeAll(messageIds);
+              _locallyMarkedReadIds.removeAll(messageIds);
               _removeAllInStreamsAndDms(messageIds);
               for (final messageId in messageIds) {
                 locatorMap.remove(messageId);
               }
             }
           case UpdateMessageFlagsRemoveEvent():
+            _locallyMarkedReadIds.removeAll(event.messages);
             final newlyUnreadInStreams = <int, TopicKeyedMap<QueueList<int>>>{};
             final newlyUnreadInDms = <DmNarrow, QueueList<int>>{};
             for (final messageId in event.messages) {
@@ -511,6 +522,118 @@ class Unreads extends PerAccountStoreBase with ChangeNotifier {
         }
     }
     notifyListeners();
+  }
+
+  /// The highest message ID currently tracked as unread, or 0 if none.
+  int get maxUnreadMessageId {
+    var maxId = 0;
+    for (final id in locatorMap.keys) {
+      if (id > maxId) maxId = id;
+    }
+    return maxId;
+  }
+
+  /// Return the set of message IDs currently tracked in [Unreads].
+  Set<int> get trackedUnreadMessageIds => Set<int>.of(locatorMap.keys);
+
+  /// Return the narrow where [messageId] is currently tracked as unread, if any.
+  SendableNarrow? narrowForUnreadMessageId(int messageId) => locatorMap[messageId];
+
+  /// Mark [messageIds] as read locally, returning true if any unread state
+  /// changed.
+  ///
+  /// When [recordForUnknownOldUnreads] is true, IDs not in [locatorMap] are
+  /// also recorded when [oldUnreadsMissing] is true (e.g. cached-only SQLite
+  /// unreads older than the initial snapshot) so catch-up edits do not re-add
+  /// them to [mentions].
+  bool markMessagesAsReadLocally(
+    Iterable<int> messageIds, {
+    bool recordForUnknownOldUnreads = false,
+  }) {
+    final toRemove = <int>[];
+    for (final id in messageIds) {
+      final tracked = locatorMap.containsKey(id) || mentions.contains(id);
+      if (tracked) {
+        toRemove.add(id);
+        _locallyMarkedReadIds.add(id);
+      } else if (recordForUnknownOldUnreads && oldUnreadsMissing) {
+        _locallyMarkedReadIds.add(id);
+      }
+    }
+    if (toRemove.isEmpty) return false;
+    mentions.removeAll(toRemove);
+    _removeAllInStreamsAndDms(toRemove);
+    for (final messageId in toRemove) {
+      locatorMap.remove(messageId);
+    }
+    notifyListeners();
+    return true;
+  }
+
+  /// Mark all unread messages matching [narrow] (strictly above
+  /// [minExclusiveMessageId] if non-null, up to [maxMessageId] if non-null,
+  /// and excluding [excludedMessageIds]) as read locally, returning the removed
+  /// unread message IDs.
+  List<int> markNarrowAsReadLocally(
+    Narrow narrow, {
+    int? minExclusiveMessageId,
+    int? maxMessageId,
+    Set<int> excludedMessageIds = const {},
+  }) {
+    bool withinBound(int id) =>
+      !excludedMessageIds.contains(id)
+      && (minExclusiveMessageId == null || id > minExclusiveMessageId)
+      && (maxMessageId == null || id <= maxMessageId);
+
+    List<int> removedIds;
+    switch (narrow) {
+      case CombinedFeedNarrow():
+        removedIds = [
+          for (final id in locatorMap.keys)
+            if (withinBound(id)) id,
+        ];
+      case ChannelNarrow(:final channelId):
+        final topics = streams[channelId];
+        removedIds = [
+          if (topics != null)
+            for (final ids in topics.values)
+              for (final id in ids)
+                if (withinBound(id)) id,
+        ];
+      case TopicNarrow(:final channelId, :final topic):
+        final ids = streams[channelId]?[topic];
+        removedIds = [
+          if (ids != null)
+            for (final id in ids)
+              if (withinBound(id)) id,
+        ];
+      case DmNarrow():
+        final ids = dms[narrow];
+        removedIds = [
+          if (ids != null)
+            for (final id in ids)
+              if (withinBound(id)) id,
+        ];
+      case MentionsNarrow():
+        removedIds = [
+          for (final id in mentions)
+            if (withinBound(id)) id,
+        ];
+      case StarredMessagesNarrow():
+      case KeywordSearchNarrow():
+        removedIds = const [];
+    }
+
+    if (removedIds.isNotEmpty) {
+      _locallyMarkedReadIds.addAll(removedIds);
+      mentions.removeAll(removedIds);
+      _removeAllInStreamsAndDms(removedIds);
+      for (final id in removedIds) {
+        locatorMap.remove(id);
+      }
+      notifyListeners();
+    }
+    return removedIds;
   }
 
   /// To be called on success of a mark-all-as-read task.

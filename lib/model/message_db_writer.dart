@@ -168,6 +168,27 @@ class MessageDbWriter {
     });
   }
 
+  /// Run an auxiliary read/write operation (such as pending outbound action
+  /// persistence) serialized on this account's FIFO queue, independent of
+  /// message-cache [isPoisoned] state.
+  ///
+  /// Returns `null` if the operation throws, without poisoning the message
+  /// cache writer.
+  Future<T?> enqueueAuxiliary<T>(Future<T> Function(MessageDatabase db) run) {
+    return _enqueueFifo<T?>(() async {
+      try {
+        final db = await openDb();
+        if (debugBeforeWrite != null) {
+          await debugBeforeWrite!();
+        }
+        return await run(db);
+      } catch (e, s) {
+        assert(debugLog('MessageDbWriter($accountId) auxiliary task failed: $e\n$s'));
+        return null;
+      }
+    });
+  }
+
   /// Enqueue an account purge (on logout) after any prior queued writes.
   Future<void> enqueuePurge() {
     return _enqueueFifo<void>(() async {
