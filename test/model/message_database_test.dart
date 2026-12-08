@@ -1095,6 +1095,41 @@ void main() {
   });
 
   group('pending mark-as-read tables lifecycle and identity safety', () {
+    test('an unimplemented upgrade leaves pending reads intact', () async {
+      final dir = await Directory.systemTemp.createTemp('message_db_upgrade_');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File(p.join(dir.path, 'messages.db'));
+      final account = eg.selfAccount;
+      final original = MessageDatabase.openFile(file);
+      try {
+        await original.transaction(() async {
+          await original.insertPendingMarkReadIdsInTxn(account.id, [42],
+            realmUrl: account.realmUrl, userId: account.userId);
+          await original.insertPendingMarkReadNarrowInTxn(account.id,
+            realmUrl: account.realmUrl, userId: account.userId,
+            kind: 'channel', channelId: 7, maxMessageId: 50);
+        });
+      } finally {
+        await original.close();
+      }
+
+      final upgraded = _MessageDatabaseWithoutMigration(NativeDatabase(file));
+      try {
+        await check(upgraded.customSelect('SELECT 1').get()).throws<StateError>();
+      } finally {
+        await upgraded.close();
+      }
+
+      final reopened = MessageDatabase.openFile(file);
+      addTearDown(reopened.close);
+      final pending = await reopened.transaction(() => reopened.loadPendingMarkReadInTxn(
+        account.id, realmUrl: account.realmUrl, userId: account.userId));
+      check(pending.messageIds).deepEquals([42]);
+      check(pending.narrows).single
+        ..has((r) => r.channelId, 'channelId').equals(7)
+        ..has((r) => r.maxMessageId, 'maxMessageId').equals(50);
+    });
+
     test('ensureAccount clears pending mark-read rows on identity mismatch, but preserves them on format/poison cache wipe', () async {
       final db = MessageDatabase(NativeDatabase.memory(setup: configureMessageDbPragmas));
       addTearDown(db.close);
@@ -1324,4 +1359,11 @@ void main() {
       check(afterNewSnapshot.narrows).isEmpty();
     });
   });
+}
+
+class _MessageDatabaseWithoutMigration extends MessageDatabase {
+  _MessageDatabaseWithoutMigration(super.e);
+
+  @override
+  int get schemaVersion => super.schemaVersion + 1;
 }

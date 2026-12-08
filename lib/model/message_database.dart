@@ -293,9 +293,6 @@ class MessageDatabase extends _$MessageDatabase {
       await m.createAll();
       await _createFtsObjects();
     },
-    // Cache semantics: everything here can be refetched, except when upgrading
-    // in place for additive indexes/FTS tables so offline startup keeps
-    // existing snapshots and cached messages intact.
     onUpgrade: (m, from, to) async {
       if (from == 1 && to == 2) {
         final cols = await customSelect('PRAGMA table_info(server_snapshots)').get();
@@ -311,6 +308,11 @@ class MessageDatabase extends _$MessageDatabase {
         await _createFtsObjects();
         await _backfillFtsFromExistingRows();
         return;
+      }
+      // Like AppDatabase, reset on a developer downgrade. Never do this on an
+      // upgrade: unlike cached messages, pending reads cannot be refetched.
+      if (from <= to) {
+        throw StateError('Missing message database migration from $from to $to');
       }
       await _dropAllTables(m);
       await m.createAll();
