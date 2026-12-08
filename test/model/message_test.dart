@@ -2692,7 +2692,7 @@ void main() {
       check(async.pendingTimers).isEmpty();
     }));
 
-    test('marks messages read locally immediately while offline and syncs when connectivity recovers', () => awaitFakeAsync((async) async {
+    test('marks messages read locally while offline and syncs when a VPN connects', () => awaitFakeAsync((async) async {
       testBinding.connectivityResult = const [ConnectivityResult.none];
       addTearDown(testBinding.reset);
 
@@ -2729,9 +2729,9 @@ void main() {
       async.elapse(const Duration(seconds: 5));
       check(connection.takeRequests()).isEmpty();
 
-      // Reconnecting wakes the flush loop and sends the queued read flag to the server.
+      // The VPN may be the only transport reported for a working connection.
       connection.prepare(json: UpdateMessageFlagsResult(messages: [m1.id]).toJson());
-      testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
+      testBinding.notifyConnectivityChanged(const [ConnectivityResult.vpn]);
       async.elapse(Duration.zero);
       checkUpdateFlagsRequest(connection.takeRequests().single, [m1.id]);
 

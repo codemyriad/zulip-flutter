@@ -59,17 +59,13 @@ class ConnectivityMonitor with ChangeNotifier {
   ///
   /// Starts true before the first platform connectivity reading arrives,
   /// so transient initial loads don't look offline prematurely; transitions
-  /// cleanly to false when a reading is empty, contains
-  /// [ConnectivityResult.none], or only has [ConnectivityResult.vpn] with no
-  /// underlying network transport.
+  /// to false when a reading is empty or contains [ConnectivityResult.none].
+  /// A VPN may be the only transport reported for a working connection.
   bool get hasConnectivity =>
     _lastResults == null || _resultsHaveConnectivity(_lastResults!);
 
   static bool _resultsHaveConnectivity(Set<ConnectivityResult> results) {
-    if (results.isEmpty || results.contains(ConnectivityResult.none)) {
-      return false;
-    }
-    return results.any((r) => r != ConnectivityResult.vpn);
+    return results.isNotEmpty && !results.contains(ConnectivityResult.none);
   }
 
   /// The number of connectivity updates recorded so far,
