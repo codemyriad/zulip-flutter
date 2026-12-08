@@ -2354,6 +2354,9 @@ class LiveGlobalStoreBackend implements GlobalStoreBackend {
 
   static Future<MessageDatabase> _defaultOpenMessageDb() async {
     final file = await messageDatabaseFile();
+    // Exclude the directory before SQLite can create any files in it. The WAL
+    // can contain message bodies not yet checkpointed into the database.
+    await LiveGlobalStore._maybeDisableOsBackup(file.parent);
     final db = MessageDatabase.openFile(file);
     try {
       await db.customSelect('SELECT 1').get();
@@ -2361,7 +2364,6 @@ class LiveGlobalStoreBackend implements GlobalStoreBackend {
       await db.close().catchError((_) {});
       rethrow;
     }
-    unawaited(LiveGlobalStore._maybeDisableOsBackup(file)); // TODO(log) on error
     return db;
   }
 
@@ -2729,13 +2731,13 @@ class LiveGlobalStore extends GlobalStore {
     return containerDbDir!;
   }
 
-  /// Excludes the provided database file from OS backups.
+  /// Excludes an existing file or directory from OS backups.
   ///
   /// It is no-op on platforms other than iOS.
-  static Future<void> _maybeDisableOsBackup(File databaseFile) async {
+  static Future<void> _maybeDisableOsBackup(FileSystemEntity entity) async {
     switch (defaultTargetPlatform) {
       case TargetPlatform.iOS:
-        await IosNativeHostApi().setExcludedFromBackup(databaseFile.path);
+        await IosNativeHostApi().setExcludedFromBackup(entity.path, isDirectory: entity is Directory);
 
       case TargetPlatform.android:
         // On Android, backups are disabled for all files.

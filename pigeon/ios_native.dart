@@ -10,13 +10,12 @@ import 'package:pigeon/pigeon.dart';
 
 @HostApi()
 abstract class IosNativeHostApi {
-  /// Sets UrlResourceValues.isExcludedFromBackup for the given file path.
+  /// Sets UrlResourceValues.isExcludedFromBackup for the given path.
   ///
-  /// The file at this path must already exist,
-  /// and be a regular file (not a directory).
+  /// The file or directory at this path must already exist.
   ///
   /// See doc:
   ///   https://developer.apple.com/documentation/foundation/urlresourcevalues/isexcludedfrombackup
   ///   https://developer.apple.com/documentation/foundation/optimizing-your-app-s-data-for-icloud-backup
-  void setExcludedFromBackup(String filePath);
+  void setExcludedFromBackup(String path, {required bool isDirectory});
 }

@@ -2,11 +2,11 @@ import Flutter
 import UIKit
 
 public class IosNativeHostApiImpl: IosNativeHostApi {
-  func setExcludedFromBackup(filePath: String) throws {
+  func setExcludedFromBackup(path: String, isDirectory: Bool) throws {
     var resourceValues = URLResourceValues()
     resourceValues.isExcludedFromBackup = true
 
-    var url = URL(fileURLWithPath: filePath, isDirectory: false)
+    var url = URL(fileURLWithPath: path, isDirectory: isDirectory)
     try url.setResourceValues(resourceValues)
   }
 }

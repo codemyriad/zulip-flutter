@@ -79,15 +79,14 @@ class IosNativePigeonCodec: FlutterStandardMessageCodec, @unchecked Sendable {
 
 /// Generated protocol from Pigeon that represents a handler of messages from Flutter.
 protocol IosNativeHostApi {
-  /// Sets UrlResourceValues.isExcludedFromBackup for the given file path.
+  /// Sets UrlResourceValues.isExcludedFromBackup for the given path.
   ///
-  /// The file at this path must already exist,
-  /// and be a regular file (not a directory).
+  /// The file or directory at this path must already exist.
   ///
   /// See doc:
   ///   https://developer.apple.com/documentation/foundation/urlresourcevalues/isexcludedfrombackup
   ///   https://developer.apple.com/documentation/foundation/optimizing-your-app-s-data-for-icloud-backup
-  func setExcludedFromBackup(filePath: String) throws
+  func setExcludedFromBackup(path: String, isDirectory: Bool) throws
 }
 
 /// Generated setup class from Pigeon to handle messages through the `binaryMessenger`.
@@ -96,10 +95,9 @@ class IosNativeHostApiSetup {
   /// Sets up an instance of `IosNativeHostApi` to handle messages through the `binaryMessenger`.
   static func setUp(binaryMessenger: FlutterBinaryMessenger, api: IosNativeHostApi?, messageChannelSuffix: String = "") {
     let channelSuffix = messageChannelSuffix.count > 0 ? ".\(messageChannelSuffix)" : ""
-    /// Sets UrlResourceValues.isExcludedFromBackup for the given file path.
+    /// Sets UrlResourceValues.isExcludedFromBackup for the given path.
     ///
-    /// The file at this path must already exist,
-    /// and be a regular file (not a directory).
+    /// The file or directory at this path must already exist.
     ///
     /// See doc:
     ///   https://developer.apple.com/documentation/foundation/urlresourcevalues/isexcludedfrombackup
@@ -108,9 +106,10 @@ class IosNativeHostApiSetup {
     if let api = api {
       setExcludedFromBackupChannel.setMessageHandler { message, reply in
         let args = message as! [Any?]
-        let filePathArg = args[0] as! String
+        let pathArg = args[0] as! String
+        let isDirectoryArg = args[1] as! Bool
         do {
-          try api.setExcludedFromBackup(filePath: filePathArg)
+          try api.setExcludedFromBackup(path: pathArg, isDirectory: isDirectoryArg)
           reply(wrapResult(nil))
         } catch {
           reply(wrapError(error))

@@ -74,22 +74,21 @@ class IosNativeHostApi {
   final String pigeonVar_messageChannelSuffix;
 
 
-  /// Sets UrlResourceValues.isExcludedFromBackup for the given file path.
+  /// Sets UrlResourceValues.isExcludedFromBackup for the given path.
   ///
-  /// The file at this path must already exist,
-  /// and be a regular file (not a directory).
+  /// The file or directory at this path must already exist.
   ///
   /// See doc:
   ///   https://developer.apple.com/documentation/foundation/urlresourcevalues/isexcludedfrombackup
   ///   https://developer.apple.com/documentation/foundation/optimizing-your-app-s-data-for-icloud-backup
-  Future<void> setExcludedFromBackup(String filePath) async {
+  Future<void> setExcludedFromBackup(String path, {required bool isDirectory}) async {
     final pigeonVar_channelName = 'dev.flutter.pigeon.zulip.IosNativeHostApi.setExcludedFromBackup$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
       pigeonVar_channelName,
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[filePath]);
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[path, isDirectory]);
     final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
     _extractReplyValueOrThrow(
         pigeonVar_replyList,
