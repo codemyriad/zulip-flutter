@@ -2200,7 +2200,7 @@ void main() {
       check(newStore.unreads.isUnread(m1.id)).equals(false);
     }));
 
-    test('persists offline read marking in MessageDatabase across cold restart and flushes when back online', () => awaitFakeAsync((async) async {
+    test('offline reads survive restart and sync on reconnect', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 50, name: 'GoCassini');
       final m1 = eg.streamMessage(id: 501, stream: channel, topic: 'Cassini Live', flags: []);
       final m2 = eg.streamMessage(id: 502, stream: channel, topic: 'Cassini Live', flags: []);
@@ -2240,7 +2240,6 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Seed m1..m2 into MessageDatabase via reconcileMessages while online.
       final ticket = store.openFetchTicket(channelId: channel.streamId);
       store.reconcileMessages(
         [m1, m2],
@@ -2259,7 +2258,6 @@ void main() {
       store.closeFetchTicket(ticket);
       await writer.drainForTesting();
 
-      // Go offline and read m1 by scrolling, then mark the topic as read.
       globalStore.connectivityMonitor;
       async.flushMicrotasks();
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
@@ -2273,7 +2271,7 @@ void main() {
       check(store.unreads.countInTopicNarrow(channel.streamId, eg.t('Other Topic'))).equals(1);
       check(connection.takeRequests().where((r) => r.url.path.contains('/messages/flags'))).isEmpty();
 
-      // Simulate killing the app and restarting cold while STILL offline, reusing the same backend/DB.
+      // Restart with the same database, still offline.
       testBinding.connectivityResult = const [ConnectivityResult.none];
       addTearDown(testBinding.reset);
       globalStore.dispose();
@@ -2295,7 +2293,6 @@ void main() {
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // Persisted pending mark-read kept m1 and m2 read across cold restart!
       check(restartedStore.unreads.countInTopicNarrow(channel.streamId, eg.t('Cassini Live'))).equals(0);
       check(restartedStore.unreads.isUnread(m1.id)).equals(false);
       check(restartedStore.unreads.isUnread(m2.id)).equals(false);
@@ -2312,8 +2309,7 @@ void main() {
       check(localWindow!.messages.map((m) => m.flags.contains(MessageFlag.read)))
         .deepEquals([true, true]);
 
-      // Reconnect: event stream recovers (first aborting the initial poll backoff,
-      // then advancing the debug-paused loop) and pending mark-read IDs flush to server!
+      // Wake the poll before advancing its paused loop.
       restartedConn.clearPreparedResponses();
       restartedConn.prepare(json: GetEventsResult(events: [], queueId: restartedStore.queueId).toJson());
       restartedConn.prepare(json: UpdateMessageFlagsResult(messages: [m1.id, m2.id]).toJson());
@@ -2335,9 +2331,7 @@ void main() {
           'flag': 'read',
         });
 
-      // Immediately after HTTP 200 (before the UpdateMessageFlagsAddEvent arrives on
-      // getEvents), the IDs are retained as a sent-overlay bridge (so an offline kill
-      // right here still shows them as read) and no longer queued as unsent messageIds!
+      // The server accepted the request, but the read event is not yet on disk.
       final bridgeInDb = await writer.runRead(
         (db) => db.loadPendingMarkReadInTxn(eg.selfAccount.id),
       );
@@ -2346,8 +2340,6 @@ void main() {
         ..has((x) => x.sentOverlayMessageIds, 'sentOverlayMessageIds').deepEquals([m1.id, m2.id])
         ..has((x) => x.narrows, 'narrows').isEmpty();
 
-      // Once an event batch past lastEventId (which started at 2) is persisted,
-      // the sent-overlay rows are pruned!
       restartedConn.prepare(json: GetEventsResult(
         events: [
           UpdateMessageFlagsAddEvent(
@@ -2376,7 +2368,7 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('persists narrow-level offline mark-as-read when oldUnreadsMissing is true across cold restart', () => awaitFakeAsync((async) async {
+    test('queued narrow survives restart with incomplete unreads', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 60, name: 'GoCassini');
       final m1 = eg.streamMessage(id: 601, stream: channel, topic: 'Cassini Live', flags: []);
 
@@ -2422,7 +2414,6 @@ void main() {
       await writer.drainForTesting();
       check(store.unreads.countInNarrow(topicNarrow)).equals(0);
 
-      // Simulate cold restart while still offline.
       testBinding.connectivityResult = const [ConnectivityResult.none];
       addTearDown(testBinding.reset);
       globalStore.dispose();
@@ -2446,7 +2437,6 @@ void main() {
 
       check(restartedStore.unreads.countInNarrow(topicNarrow)).equals(0);
 
-      // Reconnect: narrow task replays via /api/v1/messages/flags/narrow and clears from SQLite.
       restartedConn.clearPreparedResponses();
       restartedConn.prepare(json: GetEventsResult(events: [], queueId: restartedStore.queueId).toJson());
       restartedConn.prepare(json: UpdateMessageFlagsForNarrowResult(
@@ -2474,9 +2464,7 @@ void main() {
         ..bodyFields['num_before'].equals('1000')
         ..bodyFields['num_after'].equals('0');
 
-      // Immediately after HTTP 200 (before an event batch past lastEventId is persisted),
-      // the narrow row is marked isSentOverlayOnly=true to bridge offline restarts, then
-      // pruned once the subsequent event batch is persisted!
+      // Keep the sent row across a restart until the event log catches up.
       final bridgeInDb = await writer.runRead(
         (db) => db.loadPendingMarkReadInTxn(eg.selfAccount.id),
       );
@@ -2513,7 +2501,7 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('persists offline pending reads across cold restart even when BoolGlobalSetting.messageDatabase is false (default)', () => awaitFakeAsync((async) async {
+    test('pending reads survive restart with the message cache disabled', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 61, name: 'GoCassini');
       final m1 = eg.streamMessage(id: 611, stream: channel, topic: 'Default Off', flags: []);
 
@@ -2538,7 +2526,6 @@ void main() {
         }
       }
 
-      // Note: messageDatabase is FALSE (default)!
       await prepare(
         async,
         messageDatabase: false,
@@ -2557,7 +2544,6 @@ void main() {
       await writer.drainForTesting();
       check(store.unreads.countInTopicNarrow(channel.streamId, eg.t('Default Off'))).equals(0);
 
-      // Kill app and cold-restart offline with messageDatabase still FALSE.
       globalStore.dispose();
 
       final restartedGlobalStore = UpdateMachineTestGlobalStore(
@@ -2598,9 +2584,8 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('persisted cold start with skipped event log does not discard unsent pending IDs missing from stale snapshot, and does not flush before catch-up', () => awaitFakeAsync((async) async {
+    test('truncated log: keep post-snapshot reads until catch-up', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 62, name: 'GoCassini');
-      // Snapshot at t=0 has maxMessageId=700 and NO unread messages.
       final snapJson = jsonDecode(jsonEncode(eg.initialSnapshot(
         queueId: 'queue-skip-log',
         lastEventId: 1,
@@ -2626,7 +2611,7 @@ void main() {
         lastEventId: 50,
       );
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
-      // Seed pending ID 750 (a post-snapshot message read offline before event log truncated).
+      // The read postdates the snapshot and is missing from the truncated log.
       await writer.enqueueWrite((db, {required removalOnly}) async {
         await db.transaction(() => db.insertPendingMarkReadIdsInTxn(
           eg.selfAccount.id,
@@ -2637,7 +2622,6 @@ void main() {
       });
       await writer.drainForTesting();
 
-      // Replacement store prepares /messages/flags response BEFORE replacement completes!
       final freshSnapJson = jsonDecode(jsonEncode(eg.initialSnapshot(
         queueId: 'queue-fresh',
         lastEventId: 60,
@@ -2659,8 +2643,7 @@ void main() {
         }
       }
 
-      // Start CONNECTED! The persisted store must NOT send /messages/flags before replacement,
-      // and must NOT delete ID 750 despite 750 being absent from the stale persisted snapshot!
+      // Start online with a snapshot that predates message 750.
       final connectedGlobal = UpdateMachineTestGlobalStore(
         backend: backend,
         accounts: [eg.selfAccount],
@@ -2678,20 +2661,17 @@ void main() {
         connectedGlobal.apiConnectionFromAccount(eg.selfAccount) as FakeApiConnection;
       final persistedStore = await connectedGlobal.perAccount(eg.selfAccount.id);
 
-      // Before replacement triggers (Duration.zero), NO requests were sent on persistedConn!
       check(persistedConn.takeRequests()).isEmpty();
       final pendingBeforeReplace = await writer.runRead(
         (db) => db.loadPendingMarkReadInTxn(eg.selfAccount.id),
       );
       check(pendingBeforeReplace!.messageIds).deepEquals([750]);
 
-      // Now let _replaceStoreImmediately trigger _reloadPerAccount -> fresh /register!
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
       final replacedStore = connectedGlobal.perAccountSync(eg.selfAccount.id)!;
       check(replacedStore).not((it) => it.identicalTo(persistedStore));
-      // Replacement store immediately reflects 750 as read locally AND flushes /messages/flags!
       check(replacedStore.unreads.isUnread(750)).equals(false);
       final replacedConn = replacedStore.connection as FakeApiConnection;
       final flagReqs = replacedConn.takeRequests()
@@ -2705,7 +2685,7 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('store replacement with gated writer persists carried-over IDs and narrows so a second restart never loses them', () => awaitFakeAsync((async) async {
+    test('reads queued during store replacement survive another restart', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 63, name: 'GoCassini');
       final m1 = eg.streamMessage(id: 801, stream: channel, topic: 'Handoff', flags: []);
 
@@ -2741,7 +2721,7 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Trigger BAD_EVENT_QUEUE_ID so replacement store starts loading; delay /register by 50ms.
+      // Delay registration to leave time to queue reads on the old store.
       connection.prepare(apiException: eg.apiExceptionBadEventQueueId(queueId: store.queueId));
       final snap2 = Map<String, dynamic>.of(snap1)..['queue_id'] = 'q-handoff-2';
       globalStore.prepareRegisterQueueResponse = (newConn) {
@@ -2749,15 +2729,12 @@ void main() {
       };
       advancePoll(async);
 
-      // Pause network connectivity right before queueing offline actions during the 50ms reload window,
-      // and gate the DB writer right AFTER replacement finishes its initMessageDbFromRegister!
       globalStore.connectivityMonitor;
       async.flushMicrotasks();
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
       async.flushMicrotasks();
 
-      // At t=50ms, replacement store finishes /register and starts initMessageDbFromRegister.
-      // Queue offline read actions on the old store right before _setPerAccount disposes oldStore!
+      // Queue both reads before the new store takes over.
       final topicWith = TopicNarrow(channel.streamId, eg.t('Handoff'), with_: 801);
       store.markReadFromScroll([m1.id]);
       store.markNarrowAsReadAndQueue(topicWith, maxMessageId: 801);
@@ -2769,7 +2746,6 @@ void main() {
       check(newStore).not((it) => it.identicalTo(store));
       check(newStore.unreads.countInTopicNarrow(channel.streamId, eg.t('Handoff'))).equals(0);
 
-      // Verify SQLite has exactly 1 narrow row (with withMessageId=801 preserved) and ID 801 persisted!
       final persistedAfterHandoff = await writer.runRead(
         (db) => db.loadPendingMarkReadInTxn(eg.selfAccount.id),
       );
@@ -2785,7 +2761,7 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('identity mismatch purges pending reads when messageDatabase is false and when MessageDbWriter is poisoned', () => awaitFakeAsync((async) async {
+    test('account identity change drops pending reads, even without the cache writer', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 64, name: 'GoCassini');
       final m1 = eg.streamMessage(id: 810, stream: channel, topic: 'Identity', flags: []);
 
@@ -2817,7 +2793,6 @@ void main() {
         return snap;
       }
 
-      // Case A: messageDatabase == false. User A queues CombinedFeedNarrow mark-as-read offline.
       await prepare(
         async,
         messageDatabase: false,
@@ -2836,9 +2811,7 @@ void main() {
       await writer.drainForTesting();
       globalStore.dispose();
 
-      // Restart connected with the same local accountId=1, but a DIFFERENT userId (User B)!
-      // ServerSnapshot identity mismatch forces fresh /register -> initPendingMarkReadOnly;
-      // User A's pending CombinedFeedNarrow MUST be purged and never mark User B's messages read!
+      // Reuse the local account ID for a different server user.
       testBinding.connectivityResult = const [ConnectivityResult.wifi];
       final otherUser = eg.user(userId: eg.selfUser.userId + 500, email: 'other@example.com');
       final otherAccount = eg.selfAccount.copyWith(
@@ -2863,7 +2836,7 @@ void main() {
       final otherConn = otherStore.connection as FakeApiConnection;
       check(otherConn.takeRequests().where((r) => r.url.path.contains('/messages/flags'))).isEmpty();
 
-      // Case B: messageDatabase == true with a POISONED writer across identity mismatch!
+      // Repeat with the cache enabled but its writer poisoned.
       await otherGlobal.settings.setBool(BoolGlobalSetting.messageDatabase, true);
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
       async.flushMicrotasks();
@@ -2889,7 +2862,6 @@ void main() {
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // Even though writer was poisoned, ensureAccountInTxn ran and cleared User B's pending narrow!
       check(selfStoreAgain.unreads.isUnread(m1.id)).equals(true);
       final selfConnAgain = selfStoreAgain.connection as FakeApiConnection;
       check(selfConnAgain.takeRequests().where((r) => r.url.path.contains('/messages/flags'))).isEmpty();
@@ -2899,7 +2871,7 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('turning off BoolGlobalSetting.messageDatabase at runtime keeps pending mark-read persistence and cleanup active', () => awaitFakeAsync((async) async {
+    test('disabling the message cache preserves pending reads', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 65, name: 'GoCassini');
       final m1 = eg.streamMessage(id: 821, stream: channel, topic: 'Toggle', flags: []);
       final m2 = eg.streamMessage(id: 822, stream: channel, topic: 'Toggle', flags: []);
@@ -2938,8 +2910,7 @@ void main() {
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
       async.flushMicrotasks();
 
-      // Queue m1 while messageDatabase is ON, then turn messageDatabase OFF at runtime
-      // (which poisons the cache writer in memory), and queue m2 while messageDatabase is OFF!
+      // Disabling the cache poisons its writer between the two reads.
       store.markReadFromScroll([m1.id]);
       await writer.drainForTesting();
 
@@ -2952,14 +2923,11 @@ void main() {
       store.markReadFromScroll([m2.id]);
       await writer.drainForTesting();
 
-      // Both m1 and m2 MUST be durably persisted in SQLite!
       final inDbBeforeFlush = await writer.enqueueAuxiliary(
         (db) => db.loadPendingMarkReadInTxn(eg.selfAccount.id),
       );
       check(inDbBeforeFlush!.messageIds).deepEquals([m1.id, m2.id]);
 
-      // Reconnect and flush while writer is still poisoned: rows transition to sent-overlay
-      // (with zero remaining unsent pending IDs) and are pruned once a fresh snapshot is stored!
       connection.clearPreparedResponses();
       connection.prepare(json: UpdateMessageFlagsResult(messages: [m1.id, m2.id]).toJson());
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.wifi]);
@@ -2989,7 +2957,7 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('store replacement with complete Unreads (oldUnreadsMissing: false) preserves pending IDs in SQLite, and gated in-flight narrow insert never duplicates rows', () => awaitFakeAsync((async) async {
+    test('handoff preserves restored IDs without duplicating an in-flight narrow insert', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 66, name: 'GoCassini');
       final m1 = eg.streamMessage(id: 831, stream: channel, topic: 'CompleteHandoff', flags: []);
 
@@ -3030,16 +2998,11 @@ void main() {
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
       async.flushMicrotasks();
 
-      // Persist ID 831 into SQLite BEFORE store replacement starts (exercising Codex R2 #4 / Claude R2 #1:
-      // replacement store restores 831 during initMessageDbFromRegister, clearing it from unreads, and
-      // then _setPerAccount hands off 831 from oldStore!).
+      // The replacement will find the same pending ID on disk and in the old store.
       store.markReadFromScroll([m1.id]);
       await writer.drainForTesting();
 
-      // Trigger store replacement via BAD_EVENT_QUEUE_ID WITHOUT turning connectivity
-      // on (updateMachine.debugAdvanceLoop() polls directly regardless of connectivityMonitor),
-      // so oldStore's markReadFlushLoop stays paused offline and still holds m1.id in RAM
-      // across _setPerAccount handoff!
+      // Poll without reconnecting so the old store still has the unsent read.
       connection.prepare(apiException: eg.apiExceptionBadEventQueueId(queueId: store.queueId));
       final snap2 = Map<String, dynamic>.of(snap1)..['queue_id'] = 'q-complete-2';
       globalStore.prepareRegisterQueueResponse = (newConn) {
@@ -3047,17 +3010,12 @@ void main() {
       };
       advancePoll(async);
 
-      // Advance 50ms so replacement finishes `/register`; intercept `writer.debugBeforeWrite`
-      // so replacement's `initMessageDbFromRegister` (write #1) runs unimpeded, and right as it
-      // runs we enqueue `MentionsNarrow` on `oldStore` and GATE write #2 (`oldStore`'s narrow
-      // SQLite insert) so `task.dbRowId` is genuinely `null` and in-flight across `_setPerAccount`!
+      // Hold the narrow insert until after handoff, when the task still lacks a row ID.
       final narrowInsertGate = Completer<void>();
       var writeIndex = 0;
       writer.debugBeforeWrite = () {
         writeIndex++;
         if (writeIndex == 1) {
-          // Replacement's initMessageDbFromRegister is running right now; enqueue a narrow on
-          // oldStore whose insert will be write #2 (still pending when _setPerAccount runs!).
           store.markNarrowAsReadAndQueue(const MentionsNarrow(), maxMessageId: 831);
           return Future.value();
         }
@@ -3068,19 +3026,15 @@ void main() {
       };
 
       async.elapse(const Duration(milliseconds: 50));
-      // At this moment, _setPerAccount has already run and replaced oldStore with newStore
-      // while write #2 (the narrow SQLite insert) is STILL blocked on narrowInsertGate!
       final newStore = globalStore.perAccountSync(eg.selfAccount.id)!;
       check(newStore).not((it) => it.identicalTo(store));
       check(newStore.unreads.isUnread(m1.id)).equals(false);
 
-      // Release the gated narrow insert and drain the writer!
       writer.debugBeforeWrite = null;
       narrowInsertGate.complete();
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // Verify ID 831 was NOT deleted from SQLite during handoff, and MentionsNarrow has AT MOST 1 row (no duplicate)!
       final afterHandoff = await writer.runRead(
         (db) => db.loadPendingMarkReadInTxn(eg.selfAccount.id),
       );
@@ -3090,7 +3044,6 @@ void main() {
         ..has((r) => r.kind, 'kind').equals('mentions')
         ..has((r) => r.maxMessageId, 'maxMessageId').equals(831);
 
-      // Now complete flushing on reconnect and verify zero orphaned narrow rows remain!
       final newConn = newStore.connection as FakeApiConnection;
       newConn.prepare(json: UpdateMessageFlagsForNarrowResult(
         processedCount: 0,
@@ -3118,7 +3071,7 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('offline restart between HTTP 200 and event-batch persistence preserves local read state via sent-overlay bridge without re-sending HTTP, and cached-only muted wildcard mention clears from Unreads', () => awaitFakeAsync((async) async {
+    test('cached wildcard mention stays read after a restart between HTTP success and event commit', () => awaitFakeAsync((async) async {
       final mutedChannel = eg.stream(streamId: 67, name: 'MutedAlerts');
       final mutedWildcard = eg.streamMessage(
         id: 841,
@@ -3159,7 +3112,7 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Cache mutedWildcard in SQLite, then EVICT it from store.messages RAM!
+      // Keep the mention on disk but not in memory.
       final topicNarrow = TopicNarrow(mutedChannel.streamId, eg.t('CachedMention'));
       final ticket = store.openFetchTicket(channelId: mutedChannel.streamId);
       store.reconcileMessages(
@@ -3182,9 +3135,7 @@ void main() {
       check(store.messages.containsKey(mutedWildcard.id)).isFalse();
       check(store.unreads.countInTopicNarrow(mutedChannel.streamId, eg.t('CachedMention'))).equals(1);
 
-      // Go offline and mark MentionsNarrow as read: even though mutedWildcard is ONLY in SQLite
-      // (outside RAM and absent from Unreads.mentions), markStoredNarrowAsReadInTxn returns [841]
-      // and clears it from Unreads topic map so reopening the topic sees it as read!
+      // The muted wildcard is missing from the mention list but counts toward topic unreads.
       globalStore.connectivityMonitor;
       async.flushMicrotasks();
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
@@ -3205,9 +3156,7 @@ void main() {
       check(windowOffline).isNotNull();
       check(windowOffline!.messages.single.flags).contains(MessageFlag.read);
 
-      // Reconnect just long enough for HTTP 200 on `/messages/flags/narrow` AND `/messages/flags`
-      // (queued for cached-only mutable narrow match 841) to succeed, BEFORE `getEvents` delivers
-      // or persists `UpdateMessageFlagsAddEvent`!
+      // Reconnect long enough to send both requests, but not to receive their read events.
       connection.clearPreparedResponses();
       connection.prepare(json: UpdateMessageFlagsForNarrowResult(
         processedCount: 1,
@@ -3222,14 +3171,13 @@ void main() {
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // Sanity-check that the narrow row is marked isSentOverlayOnly=true in SQLite before kill.
       final bridgeBeforeKill = await writer.runRead(
         (db) => db.loadPendingMarkReadInTxn(eg.selfAccount.id),
       );
       check(bridgeBeforeKill!.narrows).single
         .has((r) => r.isSentOverlayOnly, 'isSentOverlayOnly').isTrue();
 
-      // Kill the app right in the gap between HTTP 200 and event-log commit, and restart OFFLINE!
+      // Restart before the confirming event reaches disk.
       testBinding.connectivityResult = const [ConnectivityResult.none];
       globalStore.dispose();
 
@@ -3249,11 +3197,10 @@ void main() {
       final restartedStore = await offlineRestartGlobal.perAccount(eg.selfAccount.id);
       async.elapse(Duration.zero);
       await writer.drainForTesting();
-      // Drain the `.then(reconcileNewlyMarkedCachedIds)` callback after SQLite marks 841 read!
+      // Wait for the cached matches to update the unread counts.
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // Sent-overlay bridge re-applied the read state locally on offline restart!
       check(restartedStore.unreads.countInTopicNarrow(mutedChannel.streamId, eg.t('CachedMention'))).equals(0);
       final windowAfterRestart = await restartedStore.localWindowAsync(
         topicNarrow,
@@ -3265,8 +3212,6 @@ void main() {
       check(windowAfterRestart).isNotNull();
       check(windowAfterRestart!.messages.single.flags).contains(MessageFlag.read);
 
-      // And when connectivity returns, it does NOT re-send `/messages/flags/narrow`,
-      // and retains the same-queue sent-overlay rows without any unsent work!
       restartedConn.clearPreparedResponses();
       restartedConn.prepare(json: GetEventsResult(
         events: [
@@ -3298,7 +3243,7 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('permanent 4xx rejection on background mark-read reports error briefly and triggers store reload to reconcile unread state', () => awaitFakeAsync((async) async {
+    test('permanent read failure reports the error and restores server unread state', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 68, name: 'GoCassini');
       final m1 = eg.streamMessage(id: 851, stream: channel, topic: 'Reject4xx', flags: []);
 
@@ -3339,13 +3284,11 @@ void main() {
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
       async.flushMicrotasks();
 
-      // Optimistically mark m1 read offline.
       store.markReadFromScroll([m1.id]);
       await writer.drainForTesting();
       check(store.unreads.isUnread(m1.id)).equals(false);
 
-      // Reconnect: server rejects `/messages/flags` with permanent 400 Bad Request,
-      // and fresh `/register` returns m1 still unread on the server!
+      // The new snapshot still has the message unread.
       connection.clearPreparedResponses();
       connection.prepare(apiException: eg.apiBadRequest(message: 'Invalid message(s)'));
       globalStore.prepareRegisterQueueResponse = (newConn) =>
@@ -3355,8 +3298,6 @@ void main() {
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // Error was reported briefly to the user AND the store reloaded from server,
-      // restoring m1's unread state without re-queueing the dropped ID!
       check(lastReportedError).isNotNull();
       final reloadedStore = globalStore.perAccountSync(eg.selfAccount.id)!;
       check(reloadedStore).not((it) => it.identicalTo(store));
@@ -3367,7 +3308,7 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('empty account snapshot (maxMessageId == -1) bounds queued narrow to 0 and never marks future messages read', () => awaitFakeAsync((async) async {
+    test('queued read in an empty account excludes future messages', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 69, name: 'EmptyRealm');
       final emptySnap = jsonDecode(jsonEncode(eg.initialSnapshot(
         queueId: 'q-empty-acct',
@@ -3421,7 +3362,7 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('cached mention loaded into RAM before queued SQLite update finishes is marked read in RAM, and unstarred offline message still syncs read ID', () => awaitFakeAsync((async) async {
+    test('pending read follows a mention into memory and a message out of starred', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 70, name: 'RaceAndMutable');
       final mutedWildcard = eg.streamMessage(
         id: 861,
@@ -3496,7 +3437,6 @@ void main() {
       store.closeFetchTicket(t2);
       await writer.drainForTesting();
 
-      // Evict mutedWildcard from RAM while keeping starredMsg in RAM.
       store.messages.remove(mutedWildcard.id);
 
       globalStore.connectivityMonitor;
@@ -3504,8 +3444,7 @@ void main() {
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
       async.flushMicrotasks();
 
-      // Gate the DB writer while marking MentionsNarrow read offline, AND open the topic
-      // (`localWindowAsync`) BEFORE the writer finishes so 861 loads into RAM with its old unread flag!
+      // Load the mention into memory while its read is waiting to reach disk.
       final writeGate = Completer<void>();
       writer.debugBeforeWrite = () => writeGate.future;
       store.markNarrowAsReadAndQueue(const MentionsNarrow());
@@ -3519,7 +3458,6 @@ void main() {
       check(earlyWindow).isNotNull();
       check(store.messages.containsKey(mutedWildcard.id)).isTrue();
 
-      // Release the queued DB update: `reconcileNewlyMarkedCachedIds` MUST update the now-RAM-resident message!
       writer.debugBeforeWrite = null;
       writeGate.complete();
       async.elapse(Duration.zero);
@@ -3529,8 +3467,7 @@ void main() {
       check(store.messages[mutedWildcard.id]!.flags).contains(MessageFlag.read);
       check(store.unreads.isUnread(mutedWildcard.id)).equals(false);
 
-      // Mark StarredMessagesNarrow read offline, then suppose another device unstars 862 before reconnect
-      // so server `/messages/flags/narrow` for `is:starred` finds 0 matches — explicit ID 862 still syncs!
+      // Another client unstarred the message before the server processed the narrow.
       store.markNarrowAsReadAndQueue(const StarredMessagesNarrow());
       await writer.drainForTesting();
 
@@ -3603,7 +3540,6 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Mark topic as read and flush over HTTP so a sent-overlay narrow exists!
       connection.clearPreparedResponses();
       connection.prepare(json: UpdateMessageFlagsForNarrowResult(
         processedCount: 1,
@@ -3618,7 +3554,6 @@ void main() {
       await writer.drainForTesting();
       check(store.unreads.countInTopicNarrow(channel.streamId, eg.t('MarkUnread'))).equals(0);
 
-      // Next poll delivers confirming `add read` (event 3) followed by explicit `remove read` (event 4)!
       preparePollResponse([
         rawEvent(UpdateMessageFlagsAddEvent(
           id: 3,
@@ -3645,8 +3580,7 @@ void main() {
       await writer.drainForTesting();
       check(store.unreads.isUnread(m1.id)).equals(true);
 
-      // Now kill and restart offline from persisted snapshot + event log:
-      // m1 MUST remain UNREAD (sent-overlay narrow applied BEFORE replaying event 4)!
+      // The later mark-unread event must also win on replay.
       testBinding.connectivityResult = const [ConnectivityResult.none];
       globalStore.dispose();
 
@@ -3714,15 +3648,10 @@ void main() {
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
       async.flushMicrotasks();
 
-      // Queue m1 read while offline.
       store.markReadFromScroll([m1.id]);
       await writer.drainForTesting();
 
-      // Start an event-queue expiry reload (`_reloadPerAccount` is now in `_reloadingPerAccountStores`)
-      // while still offline so `oldStore` does NOT flush; once `newStore`'s `/register` (50ms) succeeds
-      // and enters `initPendingMarkReadOnly` (BEFORE `_reloadPerAccount`'s `finally` removes `accountId`
-      // from `_reloadingPerAccountStores`), reconnect so `newStore` flushes `/messages/flags` and
-      // receives a permanent 400 rejection!
+      // Let the old queue expire offline, so only the replacement can send the read.
       connection.clearPreparedResponses();
       connection.prepare(apiException: eg.apiExceptionBadEventQueueId(queueId: store.queueId));
       var registerCount = 0;
@@ -3737,14 +3666,11 @@ void main() {
         }
       };
 
-      // Gate `newStore`'s `initPendingMarkReadOnly` inside `UpdateMachine.load` so we can
-      // re-enable Wi-Fi and prepare the 400 response right AFTER `/register` (while
-      // `_reloadPerAccount` is STILL in `_reloadingPerAccountStores`)!
+      // Reconnect after registration but before the replacement finishes loading.
       final pendingLoadGate = Completer<void>();
       writer.debugBeforeWrite = () => pendingLoadGate.future;
       advancePoll(async);
       async.elapse(const Duration(milliseconds: 50));
-      // Now `newStore` is waiting on `pendingLoadGate` inside `initPendingMarkReadOnly`!
       midReloadConn!.clearPreparedResponses();
       midReloadConn!.prepare(apiException: eg.apiBadRequest(message: 'Invalid message(s)'));
       midReloadConn!.prepare(json: GetEventsResult(events: [HeartbeatEvent(id: 2)], queueId: null).toJson());
@@ -3756,16 +3682,13 @@ void main() {
       await writer.drainForTesting();
       async.elapse(const Duration(milliseconds: 50));
 
-      // Both the expired-queue reload (q-mid-2) AND the follow-up reconcile reload (q-mid-3) completed!
       check(registerCount).equals(2);
       final finalStore = globalStore.perAccountSync(eg.selfAccount.id)!;
       check(finalStore.queueId).equals('q-mid-3');
       check(finalStore.unreads.isUnread(m1.id)).equals(true);
-      // Wait past the 500ms debounce from the dropped m1 batch on `midReloadStore`
-      // (actually `finalStore` is fresh, let's elapse 600ms so any timers settle cleanly!).
+      // Wait past the failed batch’s debounce interval.
       async.elapse(const Duration(milliseconds: 600));
 
-      // Also verify topic-move promotion while a narrow task (`oldUnreadsMissing: true`) is pending offline!
       testBinding.connectivityResult = const [ConnectivityResult.none];
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
       async.flushMicrotasks();
@@ -3775,7 +3698,6 @@ void main() {
       finalStore.unreads.oldUnreadsMissing = true;
       finalStore.markNarrowAsReadAndQueue(TopicNarrow(channel.streamId, eg.t('MidReload')));
       await writer.drainForTesting();
-      // Now move mMove out of 'MidReload' into 'MovedDestination' before reconnecting!
       await finalStore.handleEvent(eg.updateMessageEventMoveFrom(
         origMessages: [mMove],
         newTopicStr: otherTopic.apiName,
@@ -3836,7 +3758,7 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Seed topic coverage in SQLite cache with m0, then receive m1 via live MessageEvent (stored in eventBatches & SQLite).
+      // Only the event log, not the snapshot, contains m1.
       final topicNarrow = TopicNarrow(channel.streamId, eg.t('PostSnap'));
       final ticket = store.openFetchTicket(channelId: channel.streamId);
       store.reconcileMessages(
@@ -3857,7 +3779,6 @@ void main() {
       store.closeFetchTicket(ticket);
       await writer.drainForTesting();
 
-      // Deliver an older `remove read` on m0 (event 3) and a new unread MessageEvent m1 (event 4)!
       preparePollResponse([
         rawEvent(UpdateMessageFlagsRemoveEvent(
           id: 3,
@@ -3880,7 +3801,7 @@ void main() {
       check(store.unreads.isUnread(m0.id)).equals(true);
       check(store.unreads.isUnread(m1.id)).equals(true);
 
-      // Go offline and read both m0 (which had an OLDER stored remove-read event 3) and m1 (which arrived in eventBatches event 4)!
+      // Both local reads postdate the stored events.
       globalStore.connectivityMonitor;
       async.flushMicrotasks();
       testBinding.connectivityResult = const [ConnectivityResult.none];
@@ -3892,7 +3813,6 @@ void main() {
       check(store.unreads.isUnread(m0.id)).equals(false);
       check(store.unreads.isUnread(m1.id)).equals(false);
 
-      // Cold restart while STILL offline!
       globalStore.dispose();
       final restartedGlobal = UpdateMachineTestGlobalStore(
         backend: backend,
@@ -3910,7 +3830,6 @@ void main() {
       await writer.drainForTesting();
       async.elapse(Duration.zero);
 
-      // Both m0 and m1 must remain READ in Unreads, RAM, AND SQLite localWindowAsync!
       check(restartedStore.unreads.isUnread(m0.id)).equals(false);
       check(restartedStore.unreads.isUnread(m1.id)).equals(false);
       check(restartedStore.messages[m1.id]!.flags).contains(MessageFlag.read);
@@ -3927,7 +3846,6 @@ void main() {
         check(msg.flags).contains(MessageFlag.read);
       }
 
-      // Reconnecting flushes BOTH [890, 891] to the server!
       final restartedConn = restartedStore.connection as FakeApiConnection;
       restartedConn.clearPreparedResponses();
       restartedConn.prepare(json: GetEventsResult(events: [HeartbeatEvent(id: 5)], queueId: null).toJson());
@@ -3989,7 +3907,6 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Mark topic as read and flush over HTTP -> creates sent-overlay narrow row.
       connection.clearPreparedResponses();
       connection.prepare(json: UpdateMessageFlagsForNarrowResult(
         processedCount: 2,
@@ -4003,8 +3920,7 @@ void main() {
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // Event 3 marks m2 unread (persisting m2 into excluded_ids_json on the sent narrow row),
-      // and event 5 truncates the stored event log (`lastEventId - snapshot.lastEventId == 4 > 3`)!
+      // Event 5 truncates the log, including the event that marked m2 unread.
       preparePollResponse([
         rawEvent(UpdateMessageFlagsRemoveEvent(
           id: 3,
@@ -4035,8 +3951,7 @@ void main() {
       await writer.drainForTesting();
       check(storedSnapshot()!.eventLogTruncated).isTrue();
 
-      // Cold restart offline (with eventLogTruncated == true, so eventBatches are NOT replayed):
-      // m1 stays read via the sent-overlay narrow, while m2 stays UNREAD via excluded_ids_json!
+      // Without the event log, only the stored exclusion distinguishes m2 from m1.
       testBinding.connectivityResult = const [ConnectivityResult.none];
       globalStore.dispose();
       final replaceGate = Completer<void>();
@@ -4064,7 +3979,6 @@ void main() {
       check(restartedStore.unreads.isUnread(m1.id)).isNull();
       check(restartedStore.unreads.isUnread(m2.id)).equals(true);
 
-      // Let the delayed replacement `/register` complete cleanly before teardown.
       replaceGate.complete();
       async.elapse(const Duration(seconds: 5));
       await writer.drainForTesting();
@@ -4074,13 +3988,13 @@ void main() {
     }));
 
     test('narrow exclusions, batch-commit cursor, and cross-restart moves', () => awaitFakeAsync((async) async {
-      final channel = eg.stream(streamId: 75, name: 'Round6Fixes');
+      final channel = eg.stream(streamId: 75, name: 'general');
       final mA = eg.streamMessage(id: 901, stream: channel, topic: 'TopicA', flags: []);
       final mT = eg.streamMessage(id: 902, stream: channel, topic: 'TopicT', flags: []);
       final mB = eg.streamMessage(id: 903, stream: channel, topic: 'TopicB', flags: []);
 
       final snapJson = jsonDecode(jsonEncode(eg.initialSnapshot(
-        queueId: 'q-r6',
+        queueId: 'q-initial',
         lastEventId: 1,
         maxMessageId: 903,
         streams: [channel],
@@ -4109,10 +4023,8 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // 1. Cache mB so that delivering a move event for mB triggers the async
-      // `_loadMoveDbLocationsForBatch` read before `_PendingEventBatch` commits.
-      // Mark TopicA read online -> sent-overlay narrow row A (with locallyMarkedIds=[901], sentAfterEventId=2).
-      // Server returned 0 updated because 901 moved on server just before narrow ran, and move event hasn't arrived yet.
+      // The server has already moved mA, so marking TopicA read misses it.
+      // Cache mB so its later move needs a database lookup.
       final ticketB = store.openFetchTicket(channelId: channel.streamId);
       store.reconcileMessages([mB], ticket: ticketB, rawMessages: [mB.toJson()]);
       store.closeFetchTicket(ticketB);
@@ -4132,17 +4044,13 @@ void main() {
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // 2. Gate ONLY the SQLite batch write (after `_loadMoveDbLocationsForBatch`'s read completes)
-      // while delivering:
-      //    - event 3: `remove read` on mT (902)
-      //    - event 4: `move` of mB (903) from TopicB *into* TopicA (after TopicA narrow was sent!)
-      // Mark TopicT read offline BEFORE the batch commit finishes (`updateMachine.lastEventId` is
-      // still 2, while `dispatchedEventCursorId` is already 4!).
+      // Dispatch both events but hold their commit: the dispatch cursor reaches 4
+      // while the stored cursor stays at 2.
       final commitGate = Completer<void>();
       var interceptCount = 0;
       writer.debugBeforeWrite = () {
         interceptCount++;
-        // Let job #1 (`_loadMoveDbLocationsForBatch` read) run immediately; gate job #2 (`_commitEventBatchAsync` write)!
+        // Let the location lookup finish; block the batch write.
         return interceptCount == 2 ? commitGate.future : Future.value();
       };
       preparePollResponse([
@@ -4174,7 +4082,6 @@ void main() {
       ]);
       updateMachine.debugAdvanceLoop();
       async.elapse(Duration.zero);
-      // Batch events 3 & 4 have dispatched to Unreads/MessageStore, while DB commit is STILL gated!
       check(updateMachine.lastEventId).equals(2);
       check(store.unreads.isUnread(mT.id)).equals(true);
 
@@ -4184,16 +4091,14 @@ void main() {
       testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
       async.flushMicrotasks();
 
-      // Mark TopicT read offline (narrow row B, queued after event 3 even while batch commit is gated!).
+      // The new narrow must use the dispatch cursor, not the stored one.
       store.markNarrowAsReadAndQueue(TopicNarrow(channel.streamId, eg.t('TopicT')));
       writer.debugBeforeWrite = null;
       commitGate.complete();
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // 3. First offline cold restart:
-      // - Sent-overlay TopicA MUST NOT hide mB (903), which moved into TopicA at event 4 (> sentAfter=2)!
-      // - Narrow row A's exclusions MUST NOT leak onto narrow row B (TopicT)!
+      // On replay, the earlier TopicA read does not apply to mB, which moved there later.
       globalStore.dispose();
       UpdateMachineTestGlobalStore makeOfflineGlobal() {
         return UpdateMachineTestGlobalStore(
@@ -4217,7 +4122,7 @@ void main() {
       check(restart1Store.unreads.isUnread(mB.id)).equals(true);
       check(restart1Store.unreads.countInTopicNarrow(channel.streamId, eg.t('TopicT'))).equals(0);
 
-      // 4. Second offline cold restart (proving row A's exclusion backfill did NOT taint row B on disk!):
+      // Restart again to read back the exclusions written on the first restart.
       restart1Global.dispose();
       final restart2Global = makeOfflineGlobal();
       await restart2Global.settings.setBool(BoolGlobalSetting.messageDatabase, true);
@@ -4231,10 +4136,7 @@ void main() {
       check(restart2Store.unreads.isUnread(mB.id)).equals(true);
       check(restart2Store.unreads.countInTopicNarrow(channel.streamId, eg.t('TopicT'))).equals(0);
 
-      // 5. Reconnect on restart2Store:
-      // - Catch-up poll delivers the delayed move of mA (901) OUT of TopicA -> promoted via persisted `locally_marked_ids_json`!
-      // - Narrow row B flushes TopicT (without excluding mT=902)!
-      // - Promoted mA (901) flushes via `/api/v1/messages/flags`!
+      // The delayed move takes mA out of TopicA. It now needs an explicit read.
       final conn2 = restart2Store.connection as FakeApiConnection;
       conn2.takeRequests();
       conn2.clearPreparedResponses();
@@ -4254,7 +4156,7 @@ void main() {
             'propagate_mode': 'change_one',
           },
         ],
-        'queue_id': 'q-r6',
+        'queue_id': 'q-initial',
       });
       conn2.prepare(json: UpdateMessageFlagsForNarrowResult(
         processedCount: 1,
@@ -4290,7 +4192,7 @@ void main() {
     }));
 
     test('channel topic-rename, starred add, cached-only move, and fresh-register promotion', () => awaitFakeAsync((async) async {
-      final channel = eg.stream(streamId: 76, name: 'Round7Channel');
+      final channel = eg.stream(streamId: 76, name: 'general');
       final otherChannel = eg.stream(streamId: 77, name: 'OtherChannel');
       final mInCh = eg.streamMessage(id: 911, stream: channel, topic: 'OrigTopic', flags: []);
       final mStarredLater = eg.streamMessage(id: 912, stream: otherChannel, topic: 'Stars', flags: []);
@@ -4324,7 +4226,7 @@ void main() {
         async,
         messageDatabase: true,
         prepareRegisterQueueResponse: (conn) => conn.prepare(json: buildSnap(
-          queueId: 'q-r7',
+          queueId: 'q-initial',
           unreadChannels: [
             eg.unreadChannelMsgs(streamId: channel.streamId, topic: 'OrigTopic', unreadMessageIds: [mInCh.id]),
             eg.unreadChannelMsgs(streamId: otherChannel.streamId, topic: 'Stars', unreadMessageIds: [mStarredLater.id]),
@@ -4334,8 +4236,7 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Cache mStarredLater and mCachedOnly (with mCachedOnly omitted from Unreads snapshot because oldUnreadsMissing=true,
-      // and evicted from store.messages RAM so it exists ONLY in SQLite!).
+      // Only the database knows about mCachedOnly.
       final ticket = store.openFetchTicket(channelId: otherChannel.streamId);
       store.reconcileMessages(
         [mStarredLater, mCachedOnly],
@@ -4346,7 +4247,6 @@ void main() {
       await writer.drainForTesting();
       store.messages.remove(mCachedOnly.id);
 
-      // 1. Mark ChannelNarrow(channel.streamId) and StarredMessagesNarrow read online (both complete over HTTP -> sent-overlay rows).
       connection.clearPreparedResponses();
       connection.prepare(json: UpdateMessageFlagsForNarrowResult(
         processedCount: 1,
@@ -4369,9 +4269,7 @@ void main() {
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // 2. Deliver:
-      // - event 3: topic rename of mInCh (911) WITHIN `channel` (OrigTopic -> RenamedTopic)
-      // - event 4: star addition on unread mStarredLater (912) AFTER StarredMessagesNarrow completed!
+      // Rename the topic within the channel, but star the message after marking starred messages read.
       preparePollResponse([
         {
           ...rawEvent(eg.updateMessageEventMoveFrom(
@@ -4394,9 +4292,6 @@ void main() {
       advancePoll(async);
       await writer.drainForTesting();
 
-      // 3. Offline cold restart on same queue:
-      // - mInCh (911) stayed in `channel`, so sent ChannelNarrow keeps it READ (`countInChannelNarrow == 0`)!
-      // - mStarredLater (912) was starred AFTER StarredMessagesNarrow completed, so it stays UNREAD!
       globalStore.connectivityMonitor;
       async.flushMicrotasks();
       testBinding.connectivityResult = const [ConnectivityResult.none];
@@ -4423,8 +4318,7 @@ void main() {
       check(restartStore.unreads.countInChannelNarrow(channel.streamId)).equals(0);
       check(restartStore.unreads.isUnread(mStarredLater.id)).equals(true);
 
-      // 4. Queue TopicNarrow(otherChannel, 'CachedTopic') offline: SQLite-only unread mCachedOnly (913)
-      // is added to `locallyMarkedIds`, so moving 913 out of 'CachedTopic' promotes 913 to explicit ID queue!
+      // The cached match needs an explicit read if it leaves the topic.
       restartStore.markNarrowAsReadAndQueue(TopicNarrow(otherChannel.streamId, eg.t('CachedTopic')));
       await writer.drainForTesting();
       async.elapse(Duration.zero);
@@ -4435,9 +4329,7 @@ void main() {
       ));
       await writer.drainForTesting();
 
-      // 5. Simulate queue expiry (`doClearServerData`) + fresh `/register` where mInCh (911) had moved on the server
-      // to `otherChannel` BEFORE the earlier ChannelNarrow(channel) request executed (so fresh snapshot has 911 unread in `otherChannel`!):
-      // Fresh-snapshot restore promotes 911 from the sent ChannelNarrow's `locally_marked_ids_json`, AND flushes both 911 and 913!
+      // The new snapshot reveals a move that the expired queue never delivered.
       restartGlobal.dispose();
       await backend.doClearServerData(eg.selfAccount.id);
       final freshGlobal = UpdateMachineTestGlobalStore(
@@ -4447,9 +4339,8 @@ void main() {
         ..expectedLoad = ExpectedLoad.network
         ..prepareRegisterQueueResponse = (conn) {
           conn.prepare(json: buildSnap(
-            queueId: 'q-r7-fresh',
+            queueId: 'q-fresh',
             unreadChannels: [
-              // 911 moved out of `channel` into `otherChannel` before ChannelNarrow(channel) ran on server!
               eg.unreadChannelMsgs(streamId: otherChannel.streamId, topic: 'MovedAcrossChannel', unreadMessageIds: [mInCh.id]),
               eg.unreadChannelMsgs(streamId: otherChannel.streamId, topic: 'MovedFromCachedOnly', unreadMessageIds: [mCachedOnly.id]),
             ],
@@ -4462,8 +4353,6 @@ void main() {
             foundOldest: true,
             foundNewest: true,
           ).toJson());
-          // Prepare heartbeat + emoji responses for UpdateMachine.poll & fetchEmojiData after load,
-          // followed by the explicit UpdateMessageFlags response!
           conn.prepare(json: GetEventsResult(events: [HeartbeatEvent(id: 2)], queueId: null).toJson());
           conn.prepare(json: ServerEmojiData(codeToNames: {}).toJson());
           conn.prepare(json: UpdateMessageFlagsResult(messages: [mInCh.id, mCachedOnly.id]).toJson());
@@ -4527,7 +4416,7 @@ void main() {
         async,
         messageDatabase: true,
         prepareRegisterQueueResponse: (conn) => conn.prepare(json: buildSnap(
-          queueId: 'q-r8-promo',
+          queueId: 'q-promo',
           unreadChannels: [
             eg.unreadChannelMsgs(
               streamId: channel.streamId,
@@ -4540,8 +4429,6 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Cache `mMovedVisible` and `mOmittedAncient` so `markNarrowAsReadAndQueue`
-      // records both in `locally_marked_ids_json` on the sent topic narrow.
       final seedTicket = store.openFetchTicket(channelId: channel.streamId);
       store.reconcileMessages(
         [mMovedVisible, mOmittedAncient],
@@ -4564,9 +4451,7 @@ void main() {
       async.elapse(Duration.zero);
       await writer.drainForTesting();
 
-      // Expire the queue and load a fresh snapshot where 921 moved to otherChannel
-      // and 922 is omitted because oldUnreadsMissing is true. Make the explicit-ID
-      // HTTP request fail retryably, then check SQLite persistence.
+      // The fresh snapshot shows the moved message but omits the older one.
       globalStore.dispose();
       await backend.doClearServerData(eg.selfAccount.id);
 
@@ -4581,7 +4466,7 @@ void main() {
         ..prepareRegisterQueueResponse = (conn) {
           freshConn = conn;
           conn.prepare(json: buildSnap(
-            queueId: 'q-r8-fresh1',
+            queueId: 'q-fresh1',
             unreadChannels: [
               eg.unreadChannelMsgs(
                 streamId: otherChannel.streamId,
@@ -4590,9 +4475,7 @@ void main() {
               ),
             ],
           ));
-          // Promoted explicit-ID send executes before `UpdateMachine.poll()`
-          // and `fetchEmojiData()`, so prepare the transient failure right
-          // after `/register`!
+          // The promoted ID is sent before polling starts.
           conn.prepare(httpException: const SocketException('transient failure'));
         };
       await freshGlobal.settings.setBool(BoolGlobalSetting.messageDatabase, true);
@@ -4611,7 +4494,7 @@ void main() {
         eg.selfAccount.id,
         realmUrl: eg.selfAccount.realmUrl,
         userId: eg.selfUser.userId,
-        persistedQueueId: 'q-r8-fresh1',
+        persistedQueueId: 'q-fresh1',
       );
       check(pendingAfterFail.messageIds.toSet()).unorderedEquals([mMovedVisible.id, mOmittedAncient.id]);
 
@@ -4626,7 +4509,7 @@ void main() {
       final mSqlOnly = eg.streamMessage(id: 931, stream: channel, topic: 'Orig', flags: []);
 
       final snap = jsonDecode(jsonEncode(eg.initialSnapshot(
-        queueId: 'q-r8-gate',
+        queueId: 'q-gate',
         lastEventId: 1,
         maxMessageId: 931,
         streams: [channel],
@@ -4669,9 +4552,7 @@ void main() {
       await writer.drainForTesting();
       store.messages.remove(mSqlOnly.id);
 
-      // Gate SQLite writes (`writer.debugBeforeWrite`, NOT reads) so HTTP narrow
-      // completion AND `handleEvent`'s read-location check + move handler run
-      // before `reconcileNewlyMarkedCachedIds` receives `mSqlOnly.id`.
+      // Block writes, not the move handler’s location lookup.
       final writeGate = Completer<void>();
       writer.debugBeforeWrite = () => writeGate.future;
       connection.takeRequests();
@@ -4720,7 +4601,7 @@ void main() {
       final mEditedToMention = eg.streamMessage(id: 941, stream: channel, topic: 'Edits', flags: []);
 
       final snap = jsonDecode(jsonEncode(eg.initialSnapshot(
-        queueId: 'q-r8-mention',
+        queueId: 'q-mention',
         lastEventId: 1,
         maxMessageId: 941,
         streams: [channel],
@@ -4813,7 +4694,7 @@ void main() {
       final mLiveStarred = eg.streamMessage(id: 951, stream: channel, topic: 'TopicS', flags: []);
 
       final snap = jsonDecode(jsonEncode(eg.initialSnapshot(
-        queueId: 'q-r8-timeout',
+        queueId: 'q-timeout',
         lastEventId: 1,
         maxMessageId: 951,
         streams: [channel],
@@ -4880,7 +4761,7 @@ void main() {
                   all: false,
                 )),
               ],
-              'queue_id': 'q-r8-timeout',
+              'queue_id': 'q-timeout',
             },
           );
         };
@@ -4889,9 +4770,7 @@ void main() {
       async.elapse(const Duration(seconds: 3, milliseconds: 100));
       final restartStore = await loadFuture;
 
-      // Put `mLiveStarred` in RAM via reconcileMessages BEFORE the delayed
-      // resumed poll delivers the live star addition, while `startupGate` is
-      // still holding the pending-read restore.
+      // Load the message before the star event, with pending reads still waiting to be restored.
       final ticket = restartStore.openFetchTicket(channelId: channel.streamId);
       restartStore.reconcileMessages([mLiveStarred], ticket: ticket);
       restartStore.closeFetchTicket(ticket);
@@ -4919,7 +4798,7 @@ void main() {
       final mStarredFromSnap = eg.streamMessage(id: 961, stream: channel, topic: 'TopicX', flags: [MessageFlag.starred]);
 
       final snap = jsonDecode(jsonEncode(eg.initialSnapshot(
-        queueId: 'q-r8-nocache',
+        queueId: 'q-nocache',
         lastEventId: 1,
         maxMessageId: 961,
         streams: [channel],
@@ -5028,7 +4907,7 @@ void main() {
         async,
         messageDatabase: true,
         prepareRegisterQueueResponse: (conn) => conn.prepare(json: buildSnap(
-          queueId: 'q-r9-unsent',
+          queueId: 'q-unsent',
           unreadChannels: [
             eg.unreadChannelMsgs(
               streamId: channel.streamId,
@@ -5072,14 +4951,12 @@ void main() {
       await writer.drainForTesting();
       globalStore.dispose();
 
-      // Expire the queue and start a fresh `/register` where BOTH 971 (from the
-      // unsent narrow) and 972 (from the sent narrow) moved to `otherChannel`.
+      // Both messages left their respective topics before the fresh snapshot.
       await backend.doClearServerData(eg.selfAccount.id);
       UpdateMachine.debugEnablePrefetchUnreadNotifications = false;
       addTearDown(() => UpdateMachine.debugEnablePrefetchUnreadNotifications = true);
 
-      // Gate writes right after `initMessageDbFromRegister` loads pending rows so
-      // we can verify the sent-narrow row is NOT deleted before promoted IDs insert.
+      // Pause between restoring the narrow and committing its promoted IDs.
       final postRestoreGate = Completer<void>();
       FakeApiConnection? freshConn;
       final freshGlobal = UpdateMachineTestGlobalStore(
@@ -5090,7 +4967,7 @@ void main() {
         ..prepareRegisterQueueResponse = (conn) {
           freshConn = conn;
           conn.prepare(json: buildSnap(
-            queueId: 'q-r9-fresh',
+            queueId: 'q-fresh',
             unreadChannels: [
               eg.unreadChannelMsgs(
                 streamId: otherChannel.streamId,
@@ -5099,11 +4976,8 @@ void main() {
               ),
             ],
           ));
-          // `UpdateMachine.load` issues `/messages/flags/narrow` for the restored
-          // unsent narrow synchronously before `UpdateMachineTestGlobalStore`
-          // appends `poll` + `emoji`, so prepare the narrow response here and
-          // append the explicit `/messages/flags` response right after `load`
-          // queues `poll` + `emoji`.
+          // Restoring the narrow sends its request before the test store polls for events and emoji.
+          // The explicit IDs are sent afterward.
           conn.prepare(json: UpdateMessageFlagsForNarrowResult(
             processedCount: 0,
             updatedCount: 0,
@@ -5132,8 +5006,6 @@ void main() {
         messages: [mUnsentMoved.id, mSentMoved.id],
       ).toJson());
       final freshStore = await loadFreshFuture;
-      // Before the post-restore promotion write executes, the sent narrow row
-      // is still durable in SQLite (no window where neither record exists).
       final db = backend.debugMessageDatabase!;
       final beforePromoTxn = await db.loadPendingMarkReadInTxn(
         eg.selfAccount.id,
@@ -5166,7 +5038,7 @@ void main() {
       final mFetched = eg.streamMessage(id: 982, stream: channel, topic: 'T', flags: []);
 
       final snap = jsonDecode(jsonEncode(eg.initialSnapshot(
-        queueId: 'q-r9-overlay',
+        queueId: 'q-overlay',
         lastEventId: 1,
         maxMessageId: 982,
         streams: [channel],
@@ -5196,14 +5068,12 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Put `mEdited` in RAM while keeping `mFetched` absent from RAM.
       final t1 = store.openFetchTicket(channelId: channel.streamId);
       store.reconcileMessages([mEdited], ticket: t1);
       store.closeFetchTicket(t1);
       await writer.drainForTesting();
       check(store.messages[mFetched.id]).isNull();
 
-      // Go offline and mark topic `T` read (queuing explicit IDs 981, 982).
       globalStore.connectivityMonitor;
       async.flushMicrotasks();
       testBinding.connectivityResult = const [ConnectivityResult.none];
@@ -5215,9 +5085,7 @@ void main() {
       await writer.drainForTesting();
       check(store.messages[mEdited.id]!.flags).contains(MessageFlag.read);
 
-      // 1. Deliver a catch-up content edit on `mEdited` whose server `flags` lack
-      // `read` and include `mentioned`: `mEdited` stays read in RAM and is not
-      // re-added to `unreads.mentions`.
+      // The edit carries server flags from before the local read.
       await store.handleEvent(eg.updateMessageEditEvent(
         mEdited,
         flags: [MessageFlag.mentioned],
@@ -5228,9 +5096,7 @@ void main() {
       check(store.unreads.countInMentionsNarrow()).equals(0);
       check(store.unreads.countInTopicNarrow(channel.streamId, eg.t('T'))).equals(0);
 
-      // 2. Open a fetch ticket AFTER the local read was recorded and reconcile a
-      // server copy of `mFetched` whose server `flags` are still unread (`[]`):
-      // `_hasActiveLocalReadOverlay` preserves `MessageFlag.read` in RAM and SQLite.
+      // This fetch started after the local read but still returns the server’s unread copy.
       final fetchTicket = store.openFetchTicket(channelId: channel.streamId);
       store.reconcileMessages(
         [mFetched],
@@ -5301,7 +5167,7 @@ void main() {
         async,
         messageDatabase: true,
         prepareRegisterQueueResponse: (conn) => conn.prepare(json: buildSnap(
-          queueId: 'q-r10-init',
+          queueId: 'q-init',
           unreadChannels: [
             eg.unreadChannelMsgs(
               streamId: channel.streamId,
@@ -5314,7 +5180,6 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Complete `SentTopic` online so a sent-overlay narrow row is persisted.
       connection.clearPreparedResponses();
       connection.prepare(json: UpdateMessageFlagsForNarrowResult(
         processedCount: 1,
@@ -5334,9 +5199,7 @@ void main() {
       addTearDown(() => UpdateMachine.debugEnablePrefetchUnreadNotifications = true);
       addTearDown(testBinding.reset);
 
-      // Subcase A: `enqueueEpochStart` fails (call 1), fallback load succeeds
-      // (call 2), and auxiliary promotion write fails (call 3). Snapshot storage
-      // must NOT prune the sent narrow row, and event polling must NOT stall.
+      // Fail both epoch start and promotion, but let the fallback load finish.
       var writeCallsA = 0;
       writer.debugBeforeWrite = () async {
         writeCallsA++;
@@ -5354,7 +5217,7 @@ void main() {
         ..prepareRegisterQueueResponse = (conn) {
           failPromoConn = conn;
           conn.prepare(json: buildSnap(
-            queueId: 'q-r10-fail-promo',
+            queueId: 'q-fail-promo',
             unreadChannels: [
               eg.unreadChannelMsgs(
                 streamId: otherChannel.streamId,
@@ -5374,8 +5237,7 @@ void main() {
       await writer.drainForTesting();
       writer.debugBeforeWrite = null;
 
-      // Because promotion failed to commit, `storeServerSnapshot` skipped pruning
-      // the sent-overlay narrow row from `q-r10-init`!
+      // The failed promotion leaves the original narrow on disk.
       final db = backend.debugMessageDatabase!;
       final afterFailedPromo = await db.loadPendingMarkReadInTxn(
         eg.selfAccount.id,
@@ -5384,23 +5246,18 @@ void main() {
       );
       check(afterFailedPromo.narrows.any((r) => r.isSentOverlayOnly)).isTrue();
 
-      // And polling a live message event still succeeds (no self-deadlock on
-      // `_serverSnapshotStored`!).
       final liveMsgA = eg.streamMessage(id: 986, stream: channel, topic: 'LiveA');
       failPromoConn!.clearPreparedResponses();
       failPromoConn!.prepare(json: GetEventsResult(
         events: [MessageEvent(id: 3, message: liveMsgA, localMessageId: null)],
-        queueId: 'q-r10-fail-promo',
+        queueId: 'q-fail-promo',
       ).toJson());
       failPromoStore.updateMachine!.debugAdvanceLoop();
       async.elapse(const Duration(milliseconds: 50));
       check(failPromoStore.messages[liveMsgA.id]).isNotNull();
       failPromoGlobal.dispose();
 
-      // Subcase B: Now start another fresh `/register` where `enqueueEpochStart`
-      // fails (call 1), but fallback load (call 2) and atomic promotion (call 3)
-      // succeed: the promoted ID is inserted, the sent narrow row is deleted in
-      // the same transaction, `storeServerSnapshot` succeeds, and polling works!
+      // Fail epoch start again, this time letting promotion commit.
       await backend.doClearServerData(eg.selfAccount.id);
       var writeCallsB = 0;
       writer.debugBeforeWrite = () async {
@@ -5419,7 +5276,7 @@ void main() {
         ..prepareRegisterQueueResponse = (conn) {
           recoverConn = conn;
           conn.prepare(json: buildSnap(
-            queueId: 'q-r10-recover',
+            queueId: 'q-recover',
             unreadChannels: [
               eg.unreadChannelMsgs(
                 streamId: otherChannel.streamId,
@@ -5452,7 +5309,7 @@ void main() {
       recoverConn!.clearPreparedResponses();
       recoverConn!.prepare(json: GetEventsResult(
         events: [MessageEvent(id: 3, message: liveMsgB, localMessageId: null)],
-        queueId: 'q-r10-recover',
+        queueId: 'q-recover',
       ).toJson());
       recoverStore.updateMachine!.debugAdvanceLoop();
       async.elapse(const Duration(milliseconds: 50));
@@ -5465,17 +5322,11 @@ void main() {
 
     test('SQLite-only message matched by CombinedFeedNarrow and post-HTTP-200 explicit-ID fetch preserve read state', () => awaitFakeAsync((async) async {
       final channel = eg.stream(streamId: 89, name: 'SqliteOverlay');
-      // `mOldSqliteOnly` is older than `Unreads` (`oldUnreadsMissing: true`),
-      // cached in SQLite as unread, and evicted from RAM before CombinedFeedNarrow
-      // is marked read offline.
       final mOldSqliteOnly = eg.streamMessage(id: 991, stream: channel, topic: 'Old', flags: []);
-      // `mExplicitSent` is marked read explicitly, its HTTP 200 completes, and an
-      // already-started fetch reconciles an unread server copy BEFORE `add read`
-      // arrives on the event stream.
       final mExplicitSent = eg.streamMessage(id: 992, stream: channel, topic: 'New', flags: []);
 
       final snap = jsonDecode(jsonEncode(eg.initialSnapshot(
-        queueId: 'q-r10-sqlite-overlay',
+        queueId: 'q-sqlite-overlay',
         lastEventId: 1,
         maxMessageId: 992,
         streams: [channel],
@@ -5506,7 +5357,6 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // Persist `mOldSqliteOnly` in SQLite as unread, then evict it from RAM.
       final seedTicket = store.openFetchTicket(channelId: channel.streamId);
       store.reconcileMessages(
         [mOldSqliteOnly],
@@ -5529,10 +5379,7 @@ void main() {
       check(store.messages[mOldSqliteOnly.id]).isNull();
       check(store.unreads.isUnread(mOldSqliteOnly.id)).isNull();
 
-      // 1. Mark `mExplicitSent` read via explicit IDs (`markReadFromScroll`), open
-      // a fetch ticket after the local mark, let the HTTP 200 `/messages/flags`
-      // request succeed (before any `add read` event arrives), and then finish
-      // reconciling the stale unread server copy of `mExplicitSent`.
+      // Start a fetch after the local read but before its request completes.
       connection.clearPreparedResponses();
       connection.prepare(json: UpdateMessageFlagsResult(
         messages: [mExplicitSent.id],
@@ -5544,9 +5391,7 @@ void main() {
       async.elapse(const Duration(milliseconds: 600));
       await writer.drainForTesting();
 
-      // Now HTTP 200 has completed (`_markReadOnScrollQueue` and
-      // `_carriedOverUnreadIds` no longer hold 992), and `add read` has not
-      // arrived yet. Reconciling the unread server copy must keep `read`!
+      // The read request succeeded, but the event queue has not confirmed it.
       store.reconcileMessages(
         [mExplicitSent],
         ticket: inFlightTicket,
@@ -5566,9 +5411,7 @@ void main() {
       await writer.drainForTesting();
       check(store.messages[mExplicitSent.id]!.flags).contains(MessageFlag.read);
 
-      // 2. Go offline and mark `CombinedFeedNarrow` read (with `oldUnreadsMissing: true`).
-      // `mOldSqliteOnly` is absent from RAM and omitted from `Unreads`, so only
-      // SQLite `dbMatchedIds` discovers it.
+      // Only the database has this unread message.
       globalStore.connectivityMonitor;
       async.flushMicrotasks();
       testBinding.connectivityResult = const [ConnectivityResult.none];
@@ -5579,9 +5422,7 @@ void main() {
       store.markNarrowAsReadAndQueue(const CombinedFeedNarrow());
       await writer.drainForTesting();
 
-      // Deliver a content edit on `mOldSqliteOnly` (still absent from RAM!) whose
-      // server `flags` lack `read` and add `mentioned`: it must stay `read` in
-      // SQLite and must NOT be added to `Unreads.mentions`!
+      // The edit’s flags predate the local read.
       await store.handleEvent(eg.updateMessageEditEvent(
         mOldSqliteOnly,
         flags: [MessageFlag.mentioned],
@@ -5607,9 +5448,9 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('unsent narrow promotion keeps moved ID on narrow row until promotion commits, late HTTP 200 respects newer mark-unread, and pre-lookup SQLite edit preserves read', () => awaitFakeAsync((async) async {
-      final channel = eg.stream(streamId: 91, name: 'Round11Chan');
-      final otherChannel = eg.stream(streamId: 92, name: 'Round11Dest');
+    test('read promotion across moves, late responses, and edits before lookup', () => awaitFakeAsync((async) async {
+      final channel = eg.stream(streamId: 91, name: 'general');
+      final otherChannel = eg.stream(streamId: 92, name: 'engineering');
       final dmPeer = eg.otherUser;
       final dmNarrow = DmNarrow.withUser(dmPeer.userId, selfUserId: eg.selfUser.userId);
       final mOldCachedInQueue = eg.streamMessage(id: 999, stream: channel, topic: 'QueueTopic', flags: []);
@@ -5647,7 +5488,7 @@ void main() {
         async,
         messageDatabase: true,
         prepareRegisterQueueResponse: (conn) => conn.prepare(json: buildSnap(
-          queueId: 'q-r11-init',
+          queueId: 'q-init',
           unreadChannels: [
             eg.unreadChannelMsgs(
               streamId: channel.streamId,
@@ -5665,9 +5506,7 @@ void main() {
       final backend = globalStore.backend;
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
 
-      // 1. Late HTTP 200 after a newer `remove read` event:
-      // Delay `/messages/flags` HTTP 200 by 300ms. While it is in flight,
-      // deliver `add read` + `remove read` for `mLateAck` on the event stream!
+      // Deliver the mark-unread event before the earlier read request completes.
       connection.clearPreparedResponses();
       connection.prepare(
         delay: const Duration(milliseconds: 300),
@@ -5698,9 +5537,7 @@ void main() {
       ));
       await writer.drainForTesting();
 
-      // Complete the delayed HTTP 200: it must NOT add `mLateAck` to
-      // `_recentlyCompletedExplicitReadIds`! A subsequent fetch returning an
-      // unread server copy of `mLateAck` must keep it UNREAD!
+      // The late response must not override the newer event on the next fetch.
       async.elapse(const Duration(milliseconds: 350));
       await writer.drainForTesting();
       final ackTicket = store.openFetchTicket(channelId: channel.streamId);
@@ -5708,8 +5545,7 @@ void main() {
       store.closeFetchTicket(ackTicket);
       check(store.messages[mLateAck.id]!.flags).not((it) => it.contains(MessageFlag.read));
 
-      // 2. Content edit arriving BEFORE `DmNarrow` SQLite lookup runs:
-      // Persist `mPendingLookup` in SQLite as unread and evict it from RAM.
+      // Keep the unread DM on disk but not in memory.
       final seedLookupTicket = store.openFetchTicket();
       store.reconcileMessages(
         [mPendingLookup],
@@ -5730,9 +5566,7 @@ void main() {
       await writer.drainForTesting();
       store.messages.remove(mPendingLookup.id);
 
-      // Go offline, gate the writer FIFO, queue `dmNarrow`, and BEFORE the
-      // SQLite narrow lookup runs, deliver a content edit on `mPendingLookup`
-      // whose server `flags` lack `read` and add `mentioned`!
+      // Deliver the edit before the narrow lookup can find the DM.
       globalStore.connectivityMonitor;
       async.flushMicrotasks();
       testBinding.connectivityResult = const [ConnectivityResult.none];
@@ -5770,12 +5604,7 @@ void main() {
       check(rawLookupRows.single.row.flags & StoredMessageFlags.read).not((it) => it.equals(0));
       check(rawLookupRows.single.row.flags & StoredMessageFlags.mentioned).not((it) => it.equals(0));
 
-      // 3. Unsent narrow promotion atomicity when a new unread enters the narrow
-      // AND a SQLite-only match reconciles behind the promotion transaction:
-      // Clear previous pending rows, queue `QueueTopic` (containing `mMoved`),
-      // and persist `mOldCachedInQueue` (999) as unread in SQLite after queuing
-      // so `freshGlobal`'s restore discovers 999 via `reconcileNewlyMarkedCachedIds`
-      // (queuing an update to `locally_marked_ids_json` behind the promotion write).
+      // Queue a topic read, then add a cached unread that only the next store will find.
       await db.clearPendingMarkReadInTxn(eg.selfAccount.id);
       store.markNarrowAsReadAndQueue(TopicNarrow(channel.streamId, eg.t('QueueTopic')));
       await writer.drainForTesting();
@@ -5798,18 +5627,12 @@ void main() {
       store.closeFetchTicket(seedOldQueueTicket);
       await writer.drainForTesting();
       globalStore.dispose();
-      // Reset 999's read bit on disk so `freshGlobal`'s narrow restore discovers
-      // 999 as a SQLite-only unread and queues a `locally_marked_ids_json` update
-      // from `reconcileNewlyMarkedCachedIds` *behind* the promotion write!
+      // Restore must discover this unread on disk, not in the snapshot.
       await db.customUpdate(
         'UPDATE stored_messages SET flags = 0 WHERE account_id = ${eg.selfAccount.id} AND id = ${mOldCachedInQueue.id}',
       );
 
-      // Expire the queue and start a fresh `/register` where `mMoved` (1001)
-      // moved to `otherChannel` AND `mNewInTopic` (1002) entered `QueueTopic`.
-      // Pause BEFORE the promotion transaction commits (let the earlier narrow
-      // `locally_marked_ids_json` update commit first!) and verify `mMoved` is
-      // STILL preserved on the narrow row in SQLite until promotion commits!
+      // The new snapshot has one message leaving the topic and another joining it.
       await backend.doClearServerData(eg.selfAccount.id);
       UpdateMachine.debugEnablePrefetchUnreadNotifications = false;
       addTearDown(() => UpdateMachine.debugEnablePrefetchUnreadNotifications = true);
@@ -5818,10 +5641,8 @@ void main() {
       var freshWrites = 0;
       writer.debugBeforeWrite = () async {
         freshWrites++;
-        // Call 1: epoch start
-        // Call 2: narrow `_applyNarrowReadLocally` (`markStoredNarrowAsReadInTxn`)
-        // Call 3: auxiliary `_enqueueUpdatePendingMarkReadNarrowLocallyMarkedIdsInDb`
-        // Call 4: promotion `_applyMessageIdsReadLocally` -> gate here!
+        // Let epoch start, the narrow lookup, and its matched-ID update finish.
+        // Pause the fourth write, which promotes the moved ID.
         if (freshWrites == 4) {
           await promoGate.future;
         }
@@ -5834,7 +5655,7 @@ void main() {
         ..expectedLoad = ExpectedLoad.network
         ..prepareRegisterQueueResponse = (conn) {
           conn.prepare(json: buildSnap(
-            queueId: 'q-r11-fresh',
+            queueId: 'q-fresh',
             unreadChannels: [
               eg.unreadChannelMsgs(
                 streamId: otherChannel.streamId,
@@ -5857,9 +5678,7 @@ void main() {
       await freshGlobal.perAccount(eg.selfAccount.id);
       async.elapse(const Duration(milliseconds: 50));
 
-      // Before call 4 (promotion) commits, call 3 has already updated the narrow
-      // row in SQLite with `mNewInTopic`, and `mMoved` MUST still be present in
-      // `locallyMarkedIds` on that narrow row!
+      // Until promotion commits, the narrow row is the only record of the moved ID.
       final midState = await db.loadPendingMarkReadInTxn(
         eg.selfAccount.id,
         realmUrl: eg.selfAccount.realmUrl,
@@ -5869,8 +5688,6 @@ void main() {
       check(unsentRowMid.locallyMarkedIds).contains(mNewInTopic.id);
       check(unsentRowMid.locallyMarkedIds).contains(mMoved.id);
 
-      // Now release the promotion transaction: `mMoved` is atomically inserted
-      // into `pending_mark_read_ids` and trimmed from the narrow row!
       writer.debugBeforeWrite = null;
       promoGate.complete();
       await writer.drainForTesting();
@@ -5891,9 +5708,9 @@ void main() {
       async.elapse(const Duration(seconds: 15));
     }));
 
-    test('bulk move with newer unread above bound and RAM-loaded pre-lookup edit preserve exact read state', () => awaitFakeAsync((async) async {
-      final channel = eg.stream(streamId: 93, name: 'Round12Chan');
-      final otherChannel = eg.stream(streamId: 94, name: 'Round12Dest');
+    test('bounded bulk moves and edits before the read lookup completes', () => awaitFakeAsync((async) async {
+      final channel = eg.stream(streamId: 93, name: 'general');
+      final otherChannel = eg.stream(streamId: 94, name: 'engineering');
       final dmPeer = eg.otherUser;
       final dmNarrow = DmNarrow.withUser(dmPeer.userId, selfUserId: eg.selfUser.userId);
       final mTracked = eg.streamMessage(id: 1011, stream: channel, topic: 'BulkTopic', flags: []);
@@ -5901,7 +5718,7 @@ void main() {
       final mDmCached = eg.dmMessage(id: 1010, from: dmPeer, to: [eg.selfUser], flags: []);
 
       final snap = jsonDecode(jsonEncode(eg.initialSnapshot(
-        queueId: 'q-r12',
+        queueId: 'q-initial',
         lastEventId: 1,
         maxMessageId: 1011,
         realmUsers: [eg.selfUser, dmPeer],
@@ -5934,7 +5751,6 @@ void main() {
       final writer = backend.messageDbWriterForAccount(eg.selfAccount.id);
       final db = backend.debugMessageDatabase!;
 
-      // 1. Seed `mDmCached` as unread in SQLite and evict it from RAM.
       final seedDmTicket = store.openFetchTicket();
       store.reconcileMessages(
         [mDmCached],
@@ -5955,10 +5771,7 @@ void main() {
       await writer.drainForTesting();
       store.messages.remove(mDmCached.id);
 
-      // Gate the writer FIFO, mark `dmNarrow` read online so its HTTP 200
-      // completes (`_recentlyCompletedMarkReadNarrows`) while its SQLite lookup
-      // is still queued (`pendingDbMatchCount > 0`), load `mDmCached` into RAM
-      // unread, and deliver a content edit before releasing the writer gate!
+      // Let the HTTP request finish while the database lookup is blocked.
       final dmLookupGate = Completer<void>();
       writer.debugBeforeWrite = () => dmLookupGate.future;
       connection.clearPreparedResponses();
@@ -5973,8 +5786,7 @@ void main() {
       store.markNarrowAsReadAndQueue(dmNarrow);
       async.elapse(Duration.zero);
 
-      // Simulate a read bringing `mDmCached` (still unread on disk) into RAM
-      // before `dmLookupGate` releases.
+      // Load the unread copy before the lookup finishes.
       store.messages[mDmCached.id] = eg.dmMessage(
         id: mDmCached.id,
         from: dmPeer,
@@ -5997,8 +5809,7 @@ void main() {
       final rawDmRows = await db.loadFullMessagesByIds(eg.selfAccount.id, [mDmCached.id]);
       check(rawDmRows.single.row.flags & StoredMessageFlags.read).not((it) => it.equals(0));
 
-      // 2. Bulk move while narrow's initial SQLite insert is still gated
-      // (`dbRowId == null` when the move arrives):
+      // Move two messages before the narrow insert gets a row ID.
       await db.clearPendingMarkReadInTxn(eg.selfAccount.id);
       globalStore.connectivityMonitor;
       async.flushMicrotasks();
@@ -6007,9 +5818,7 @@ void main() {
       addTearDown(testBinding.reset);
       async.flushMicrotasks();
 
-      // Receive `mAboveBound` (1015 > 1011) AFTER queuing `BulkTopic` at bound 1011,
-      // while the writer FIFO is gated so `task.dbRowId` is still null when the
-      // bulk move `[1011, 1015]` arrives!
+      // Only the first message was in the topic when it was marked read.
       final bulkGate = Completer<void>();
       writer.debugBeforeWrite = () => bulkGate.future;
       store.markNarrowAsReadAndQueue(
@@ -6029,9 +5838,7 @@ void main() {
           propagateMode: PropagateMode.changeAll,
         ),
       ], lastEventId: 3);
-      // Let `beginEventBatch`'s read finish and synchronous move handling run
-      // in RAM BEFORE releasing `bulkGate`, proving `task.dbRowId == null` when
-      // the bulk move executed!
+      // Dispatch the move before releasing the narrow insert.
       async.elapse(const Duration(milliseconds: 20));
       check(store.unreads.narrowForUnreadMessageId(mAboveBound.id))
         .equals(TopicNarrow(otherChannel.streamId, eg.t('BulkMoved')));
@@ -6047,9 +5854,6 @@ void main() {
       await bulkBatchFuture;
       await writer.drainForTesting();
 
-      // `mTracked` (1011) was promoted to `pending_mark_read_ids` and trimmed
-      // from `pending_mark_read_narrows.locally_marked_ids_json`, while
-      // `mAboveBound` (1015) was NEVER marked read or added to either table!
       check(store.unreads.isUnread(mAboveBound.id)).equals(true);
       final afterBulk = await db.loadPendingMarkReadInTxn(
         eg.selfAccount.id,
@@ -6060,9 +5864,7 @@ void main() {
       final bulkNarrowRow = afterBulk.narrows.singleWhere((r) => !r.isSentOverlayOnly);
       check(bulkNarrowRow.locallyMarkedIds).isEmpty();
 
-      // 3. Cached unread in topic A enters RAM while topic A's mark-read DB
-      // lookup is gated, then moves to topic B AND receives a content edit in
-      // the same batch before the writer gate releases:
+      // An edit follows a move in the same batch, before the topic lookup completes.
       await db.clearPendingMarkReadInTxn(eg.selfAccount.id);
       final mMoveThenEdit = eg.streamMessage(id: 1009, stream: channel, topic: 'MoveEditA', flags: []);
       final seedMeTicket = store.openFetchTicket(channelId: channel.streamId);
@@ -6091,7 +5893,6 @@ void main() {
         TopicNarrow(channel.streamId, eg.t('MoveEditA')),
         maxMessageId: mTracked.id,
       );
-      // Bring `mMoveThenEdit` into RAM (still unread on disk) before the lookup runs.
       store.messages[mMoveThenEdit.id] = eg.streamMessage(
         id: mMoveThenEdit.id,
         stream: channel,
@@ -6148,10 +5949,8 @@ void main() {
       );
       check(pendingAfterMoveEdit.messageIds).contains(mMoveThenEdit.id);
 
-      // 4. Secondary message in a bulk move that was ALREADY tracked in RAM by
-      // a queued narrow whose SQLite write is gated: move promotion bumps its
-      // generation (causing the narrow SQLite write to skip it) and persists
-      // its cached SQLite read bit directly!
+      // For a secondary message already tracked in memory, the move supersedes
+      // the pending narrow write. Its read flag still needs to reach disk.
       await db.clearPendingMarkReadInTxn(eg.selfAccount.id);
       final mSec1 = eg.streamMessage(id: 1007, stream: channel, topic: 'SecBulkA', flags: []);
       final mSec2 = eg.streamMessage(id: 1008, stream: channel, topic: 'SecBulkA', flags: []);
@@ -6371,13 +6170,11 @@ void main() {
       UserSettingsUpdateEvent(id: id,
         property: UserSettingName.twentyFourHourTime, value: true));
 
-    test('append fails with messageDatabase enabled; falls back to Stage 1, then clears if Stage 1 fails', () => awaitFakeAsync((async) async {
+    test('batch write failure preserves the event log unless the fallback append also fails', () => awaitFakeAsync((async) async {
       await prepare(async, messageDatabase: true);
       check(storedSnapshot()).isNotNull();
 
-      // A failure during the Stage-2 batch transaction poisons the writer
-      // and falls back to Stage-1 _appendServerEvents, preserving the snapshot.
-      globalStore.backend.appendServerEventsError = Exception('stage 2 failed');
+      globalStore.backend.appendServerEventsError = Exception('batch write failed');
       preparePollResponse([messageEvent]);
       advancePoll(async);
       checkPollRequest(lastEventId: 2);
@@ -6385,8 +6182,6 @@ void main() {
       check(storedEventBatches()).length.equals(1);
       check(updateMachine.lastEventId).equals(3);
 
-      // With the writer poisoned, a subsequent Stage-1 append failure clears
-      // stored server data and continues polling.
       globalStore.backend.appendServerEventsError = Exception('disk full');
       preparePollResponse([settingsEvent(4)]);
       advancePoll(async);

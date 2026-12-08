@@ -2792,7 +2792,7 @@ void main() {
       async.elapse(const Duration(seconds: 10));
     }));
 
-    test('queued bounded narrow walks backwards from maxMessageId so newer server messages are never marked read', () => awaitFakeAsync((async) async {
+    test('queued narrow reads backward from its original upper bound', () => awaitFakeAsync((async) async {
       testBinding.connectivityResult = const [ConnectivityResult.none];
       addTearDown(testBinding.reset);
 
@@ -2829,8 +2829,7 @@ void main() {
       check(store.unreads.countInNarrow(topicNarrow)).equals(1); // only mNewer!
 
       final connection = store.connection as FakeApiConnection;
-      // First batch walks backwards from 100 (num_before=1000, num_after=0, include_anchor=true)
-      // and stops midway at firstProcessedId=95 (foundOldest: false), then second batch walks backwards from 94!
+      // Resume just below the first ID processed in the previous batch.
       connection.prepare(json: UpdateMessageFlagsForNarrowResult(
         processedCount: 1,
         updatedCount: 1,
@@ -2879,12 +2878,11 @@ void main() {
           'op': 'add',
           'flag': 'read',
         });
-      // mNewer (110 > 100) was untouched!
       check(store.unreads.isUnread(mNewer.id)).equals(true);
       async.elapse(const Duration(seconds: 10));
     }));
 
-    test('queued CombinedFeedNarrow with oldUnreadsMissing clears oldUnreadsMissing on completion and does not mark newer in-flight fetches read', () => awaitFakeAsync((async) async {
+    test('marking the combined feed read clears missing unreads but excludes newer fetches', () => awaitFakeAsync((async) async {
       testBinding.connectivityResult = const [ConnectivityResult.none];
       addTearDown(testBinding.reset);
 
@@ -2917,8 +2915,7 @@ void main() {
       check(store.unreads.oldUnreadsMissing).isTrue();
       check(store.unreads.countInCombinedFeedNarrow()).equals(0);
 
-      // Reconcile the in-flight fetch containing m1 (100) and a newer message m2 (105):
-      // m1 must be marked read via FlagEffect, while m2 (> 100) must stay unread!
+      // Only the first fetched message falls within the queued read’s upper bound.
       final m2Newer = eg.streamMessage(id: 105, stream: stream, topic: 't', flags: []);
       store.reconcileMessages([
         eg.streamMessage(id: 100, stream: stream, topic: 't', flags: []),
@@ -2928,7 +2925,6 @@ void main() {
       check(store.messages[100]!.flags).contains(MessageFlag.read);
       check(store.messages[105]!.flags).not((it) => it.contains(MessageFlag.read));
 
-      // Complete the queued CombinedFeedNarrow on reconnect -> oldUnreadsMissing clears to false!
       final connection = store.connection as FakeApiConnection;
       connection.prepare(json: UpdateMessageFlagsForNarrowResult(
         processedCount: 5,
@@ -2950,13 +2946,13 @@ void main() {
       async.elapse(const Duration(seconds: 10));
     }));
 
-    test('MentionsNarrow and StarredMessagesNarrow remove RAM-matched messages from Unreads maps while KeywordSearchNarrow avoids local operator divergence', () => awaitFakeAsync((async) async {
+    test('mentions and starred use flag matches; keyword search uses literal text', () => awaitFakeAsync((async) async {
       testBinding.connectivityResult = const [ConnectivityResult.none];
       addTearDown(testBinding.reset);
 
       final mutedChannel = eg.stream(streamId: 40);
       final normalChannel = eg.stream(streamId: 41);
-      // Muted wildcard mention: in Unreads.streams, omitted from Unreads.mentions!
+      // A muted wildcard counts toward topic unreads but not mentions.
       final mutedWildcard = eg.streamMessage(
         id: 401,
         stream: mutedChannel,
@@ -3014,25 +3010,21 @@ void main() {
       store.reconcileMessages([mutedWildcard, starredMsg, searchOperatorMsg], ticket: ticket);
       store.closeFetchTicket(ticket);
 
-      // Marking KeywordSearchNarrow('is:starred') must NOT locally mark starred
-      // messages whose body lacks 'is:starred', because KeywordSearchNarrow.apiEncode()
-      // sends a single [ApiNarrowSearch('is:starred')] full-text operand!
+      // KeywordSearchNarrow sends “is:starred” as text, not as a flag filter.
       store.markNarrowAsReadAndQueue(KeywordSearchNarrow('is:starred'));
       check(store.messages[searchOperatorMsg.id]!.flags).not((it) => it.contains(MessageFlag.read));
       check(store.unreads.countInTopicNarrow(normalChannel.streamId, eg.t('notes'))).equals(1);
 
-      // Marking MentionsNarrow read locally clears mutedWildcard from both RAM flags AND Unreads topic count!
       store.markNarrowAsReadAndQueue(const MentionsNarrow());
       check(store.messages[mutedWildcard.id]!.flags).contains(MessageFlag.read);
       check(store.unreads.countInTopicNarrow(mutedChannel.streamId, eg.t('muted-topic'))).equals(0);
 
-      // Marking StarredMessagesNarrow read locally clears starred messages from RAM flags AND Unreads topic count!
       store.markNarrowAsReadAndQueue(const StarredMessagesNarrow());
       check(store.messages[starredMsg.id]!.flags).contains(MessageFlag.read);
       check(store.unreads.countInTopicNarrow(normalChannel.streamId, eg.t('stars'))).equals(0);
     }));
 
-    test('markNarrowAsReadAndQueue respects explicit maxMessageId on complete-Unreads path and strictly bounds (anchorId, maxMessageId] on partial resume', () => awaitFakeAsync((async) async {
+    test('queued narrow read excludes the resume anchor and includes the upper bound', () => awaitFakeAsync((async) async {
       testBinding.connectivityResult = const [ConnectivityResult.none];
       addTearDown(testBinding.reset);
 
@@ -3058,13 +3050,11 @@ void main() {
       async.flushMicrotasks();
 
       final narrow = TopicNarrow(stream.streamId, eg.t('bounds'));
-      // Complete-Unreads path with explicit maxMessageId=15 only marks m1 (10), leaving 20 and 30 unread!
       store.markNarrowAsReadAndQueue(narrow, maxMessageId: 15);
       check(store.unreads.isUnread(10)).equals(false);
       check(store.unreads.isUnread(20)).equals(true);
       check(store.unreads.isUnread(30)).equals(true);
 
-      // Partial-progress path with anchorId=20 only marks strictly above 20 up to 30, leaving 20 untouched!
       store.markNarrowAsReadAndQueue(narrow, anchorId: 20, maxMessageId: 30);
       check(store.unreads.isUnread(20)).equals(true);
       check(store.unreads.isUnread(30)).equals(false);
@@ -3215,7 +3205,6 @@ void main() {
       check(store.messages[m1.id]!.flags).contains(MessageFlag.read);
       check(store.messages[m2.id]!.flags).contains(MessageFlag.read);
 
-      // Before reconnecting, an event marks m2 unread again!
       await store.handleEvent(UpdateMessageFlagsRemoveEvent(
         id: 2,
         flag: MessageFlag.read,
@@ -3233,8 +3222,6 @@ void main() {
       check(store.unreads.isUnread(m2.id)).equals(true);
       check(store.messages[m2.id]!.flags).not((it) => it.contains(MessageFlag.read));
 
-      // On reconnect, the queued narrow pages via GET /messages and excludes m2,
-      // sending updateMessageFlags ONLY for [m1.id]!
       final connection = store.connection as FakeApiConnection;
       connection.prepare(json: GetMessagesResult(
         anchor: 0,
@@ -3278,7 +3265,7 @@ void main() {
       await store.addMessage(m1);
 
       final connection = store.connection as FakeApiConnection;
-      // Server returned 0 updated for /messages/flags/narrow because m1 had just moved on the server!
+      // The server has already moved m1 out of the topic.
       connection.prepare(json: UpdateMessageFlagsForNarrowResult(
         processedCount: 0,
         updatedCount: 0,
@@ -3292,8 +3279,7 @@ void main() {
       check(connection.takeRequests().single.url.path)
         .equals('/api/v1/messages/flags/narrow');
 
-      // Now the move event arrives (with no `add read` event for m1): m1 is
-      // promoted from `_recentlyCompletedMarkReadNarrows` to explicit ID send!
+      // Its move event arrives after the narrow request completes.
       connection.prepare(json: UpdateMessageFlagsResult(messages: [m1.id]).toJson());
       await store.handleEvent(eg.updateMessageEventMoveFrom(
         origMessages: [m1],
@@ -3334,8 +3320,7 @@ void main() {
       store.markReadFromScroll([m1.id]);
       async.elapse(const Duration(milliseconds: 50));
 
-      // While request #1 is in flight, a `remove read` event marks m1 unread,
-      // and the user immediately reads m1 again!
+      // A second local read follows a mark-unread event while the first request is in flight.
       await store.handleEvent(UpdateMessageFlagsRemoveEvent(
         id: 2,
         flag: MessageFlag.read,
@@ -3352,7 +3337,6 @@ void main() {
       ));
       store.markReadFromScroll([m1.id]);
 
-      // Prepare response for the second HTTP request after request #1 + 500ms debounce!
       connection.prepare(json: UpdateMessageFlagsResult(messages: [m1.id]).toJson());
       async.elapse(const Duration(milliseconds: 800));
 

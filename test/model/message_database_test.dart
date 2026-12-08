@@ -663,7 +663,6 @@ void main() {
       );
       await db1.close();
 
-      // Reopen on disk and confirm all rows and Stage-1 snapshot persisted.
       final db2 = MessageDatabase.openFile(file);
       addTearDown(db2.close);
       final acct = await db2.ensureAccount(
@@ -1156,7 +1155,6 @@ void main() {
         );
       });
 
-      // Poisoned watermark for the SAME identity wipes message cache but preserves pending mark-read rows!
       check(await db.ensureAccount(accountId: 1, realmUrl: realm, userId: 100)).isNull();
       final preserved = await db.transaction(() => db.loadPendingMarkReadInTxn(1));
       check(preserved.messageIds).deepEquals([42, 43]);
@@ -1165,8 +1163,7 @@ void main() {
         ..has((r) => r.withMessageId, 'withMessageId').equals(99)
         ..has((r) => r.maxMessageId, 'maxMessageId').equals(500);
 
-      // Re-insert account metadata for userId 100, then call ensureAccount with a DIFFERENT userId 101:
-      // identity mismatch MUST clear pending mark-read rows so they never cross accounts!
+      // Reuse the same account ID for another user.
       await db.into(db.messageDbAccounts).insert(MessageDbAccountsCompanion.insert(
         accountId: const Value(1),
         realmUrl: realm.toString(),
@@ -1239,7 +1236,6 @@ void main() {
         );
       });
 
-      // Loading with realmA/user10 keeps [50, 51] and purges the anonymous row [99]!
       final strictSameLoad = await db.transaction(() => db.loadPendingMarkReadInTxn(
         1,
         realmUrl: realmA,
@@ -1247,7 +1243,6 @@ void main() {
       ));
       check(strictSameLoad.messageIds).deepEquals([50, 51]);
 
-      // Loading with a different realmUrl purges ALL rows for account 1!
       final mismatchedLoad = await db.transaction(() => db.loadPendingMarkReadInTxn(
         1,
         realmUrl: realmB,
@@ -1280,8 +1275,7 @@ void main() {
         );
       });
 
-      // Storing an UNRELATED event batch (e.g. reaction/message event 101 without add-read)
-      // must NOT delete the sent-overlay rows!
+      // An unrelated event does not confirm the read.
       await db.transaction(() => db.pruneSentPendingMarkReadFromStoredEventsInTxn(
         1,
         queueId: 'q1',
@@ -1300,9 +1294,7 @@ void main() {
       check(afterUnrelated.sentOverlayMessageIds).deepEquals([50]);
       check(afterUnrelated.narrows).single.has((r) => r.isSentOverlayOnly, 'isSentOverlayOnly').isTrue();
 
-      // Same-queue sent-overlay rows remain until a fresh snapshot on a new queue
-      // (so event-log truncation or unrelated read events never drop them early),
-      // while a stored `remove read` event invalidates explicit-ID sent rows!
+      // Truncation drops the event log, not the pending read state.
       await db.transaction(() => db.pruneSentPendingMarkReadFromStoredEventsInTxn(
         1,
         queueId: 'q1',
@@ -1321,9 +1313,6 @@ void main() {
       check(afterAddReadEvent.sentOverlayMessageIds).deepEquals([50]);
       check(afterAddReadEvent.narrows).single.has((r) => r.isSentOverlayOnly, 'isSentOverlayOnly').isTrue();
 
-      // A stored `remove read` event for ID 50 deletes its sent-overlay ID row,
-      // and storing a fresh snapshot on a new queue `q2` prunes the old queue's
-      // narrow sent-overlay row while preserving same-queue `q2` rows!
       await db.transaction(() async {
         await db.pruneSentPendingMarkReadFromStoredEventsInTxn(
           1,

@@ -2912,9 +2912,7 @@ class MessageDatabase extends _$MessageDatabase {
     await (delete(serverEventBatches)
       ..where((b) => b.accountId.equals(accountId))
     ).go();
-    // Do NOT delete sent-overlay bridge rows here: the event log was truncated
-    // so the confirming `update_message_flags` events are no longer stored on
-    // disk; keep the bridge rows until a fresh `ServerSnapshot` is stored.
+    // Keep sent reads until a fresh snapshot: truncation drops their confirming events.
     return true;
   }
 

@@ -218,7 +218,7 @@ void main() {
       }
     }));
 
-    test('DB write error on persisted start keeps Stage-1 snapshot and falls back cleanly', () => awaitFakeAsync((async) async {
+    test('write failure on startup preserves the stored snapshot', () => awaitFakeAsync((async) async {
       final (:globalStore, :connection) = await prepareStore();
       final machines = <UpdateMachine>[];
       try {
@@ -240,7 +240,6 @@ void main() {
         machines.add(um);
         um.debugPauseLoop();
 
-        // Stage-1 data loaded normally, queue unconfirmed, DB inactive & writer poisoned.
         check(um.store.streams[1]?.name).equals('General');
         check(um.store.confirmed).isFalse();
         check(um.store.dbActive).isFalse();

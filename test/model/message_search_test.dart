@@ -475,9 +475,8 @@ void main() {
         .drainForTesting();
       setup1.um.store.dispose();
 
-      // Restart with no in-memory messages loaded yet (DB-only rows)
-      // and simulate losing membership in `privStream` (now inaccessible inviteOnly).
-      // Also mark message 102 unread and starred in snapshot/RAM while DB row has read=1, starred=0!
+      // Restart without private-channel access. On disk, message 102 is read and unstarred;
+      // the new snapshot has it unread and starred.
       final setup2 = await startDbStore(
         existingGlobal: setup1.global,
         snap: eg.initialSnapshot(
@@ -517,8 +516,6 @@ void main() {
       );
       await store2.handleEvent(eg.messageEvent(m105Ram));
 
-      // Clear DB-side memory mirror if needed to prove 101 & 102 come from SQLite,
-      // and check limit=2 pagination ascending order.
       check(store2.messages.containsKey(101)).isFalse();
       final page1 = await store2.searchSavedMessages(query: 'taco', limit: 2);
       check(page1).isNotNull();
@@ -535,7 +532,6 @@ void main() {
       check(page2!.messages.map((m) => m.id)).deepEquals([101]);
       check(page2.hasMoreOlder).isFalse();
 
-      // RAM overrides: message 102 is starred & unread in live store even though DB stored read=1/starred=0!
       final starredRes = await store2.searchSavedMessages(query: 'is:starred taco', limit: 10);
       check(starredRes).isNotNull();
       check(starredRes!.messages.map((m) => m.id)).deepEquals([102]);

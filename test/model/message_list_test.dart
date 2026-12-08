@@ -5307,7 +5307,7 @@ void main() {
       check(model.outboxMessages).single.state.equals(OutboxMessageState.failed);
       checkNotified(count: 1);
 
-      // A mid-history view below atKnownNewest must NOT show the outbox.
+      // A mid-history view below atKnownNewest must not show the outbox.
       final midModel = MessageListView.init(
         store: store,
         narrow: narrow,
@@ -5368,7 +5368,7 @@ void main() {
       final localId = model.outboxMessages.single.localMessageId;
 
       // Event arrives before revalidation succeeds: item moves to sent state,
-      // message 30 is NOT appended past the gap, and revalidation backoff wakes.
+      // message 30 is not appended past the gap, and revalidation backoff wakes.
       connection.prepare(delay: const Duration(seconds: 1),
         json: newestResult(foundOldest: true, messages: [
           m10,
@@ -5420,7 +5420,7 @@ void main() {
         content: 'fast send');
       async.elapse(Duration.zero);
       await sendFuture;
-      // Debounce timer has NOT fired yet; outbox message is still hidden.
+      // Debounce timer has not fired yet; outbox message is still hidden.
       final localId = store.outboxMessages.keys.single;
       check(model.outboxMessages).isEmpty();
 
@@ -5982,7 +5982,6 @@ void main() {
         connection.prepare(httpException: const SocketException('offline'));
         unawaited(v.fetchInitial());
         async.elapse(Duration.zero);
-        // Must NOT synthesize a false authoritative empty list (`fetched == true, messages.isEmpty`).
         check(v)
           ..fetched.isFalse()
           ..fetchInitialFailing.isTrue()
@@ -6012,12 +6011,12 @@ void main() {
         ..haveNewest.isTrue();
       check(model.messages.map((m) => m.id).toList()).deepEquals([10]);
 
-      // Another view's fetch learning a newer message must NOT invalidate haveNewest on saved view.
+      // Another view's fetch learning a newer message must not invalidate haveNewest on saved view.
       final m50 = eg.streamMessage(id: 50, stream: stream, topic: 'T', content: '<p>gap 50</p>');
       model.handleMessagesLearnedFromFetch([m50]);
       check(model.haveNewest).isTrue();
 
-      // A live MessageEvent across an unknown offline gap must NOT append directly to saved view.
+      // A live MessageEvent across an unknown offline gap must not append directly to saved view.
       final m60 = eg.streamMessage(id: 60, stream: stream, topic: 'T', content: '<p>live 60</p>');
       await store.handleEvent(eg.messageEvent(m60));
       check(model.messages.map((m) => m.id).toList()).deepEquals([10]);
@@ -6061,7 +6060,7 @@ void main() {
       final m100 = eg.streamMessage(id: 100, stream: stream, topic: 'T', content: '<p>cached 100</p>');
       await prepareMessages(foundOldest: false, messages: [m100]);
 
-      // Case 1: Hung online network opening uncached NumericAnchor(5) -> waits <500ms, falls back at 500ms.
+      // Online, give the request 500ms before falling back.
       final hungView = MessageListView.init(
         store: store,
         narrow: TopicNarrow(stream.streamId, eg.t('T')),
@@ -6090,7 +6089,7 @@ void main() {
       check(hungView.messages.map((m) => m.id).toList()).deepEquals([5, 100]);
       hungView.dispose();
 
-      // Case 2: Offline (!hasConnectivity) opening uncached NumericAnchor(5) -> falls back immediately!
+      // Offline, show the saved page without waiting.
       TestZulipBinding.instance.connectivityResult = const [ConnectivityResult.none];
       addTearDown(TestZulipBinding.instance.reset);
       final offlineGlobal = eg.globalStore();

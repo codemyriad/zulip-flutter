@@ -203,7 +203,7 @@ void main() {
         await tester.pump();
         checkConfirmDialog(tester, 1);
 
-        // Simulate device going offline and store being replaced while dialog is open!
+        // Replace the store while the confirmation dialog is open.
         testBinding.globalStore.connectivityMonitor;
         await tester.pump();
         testBinding.notifyConnectivityChanged(const [ConnectivityResult.none]);
@@ -226,8 +226,6 @@ void main() {
         await newStore.addSubscription(eg.subscription(channel));
         check(newStore.unreads.countInNarrow(narrow)).equals(1);
 
-        // Re-locate confirm button after the GlobalStore rebuild and tap confirm —
-        // must NOT crash on assert(!_disposed) and must apply to newStore!
         final (rebuiltConfirmButton, _) = checkConfirmDialog(tester, 1);
         await tester.tap(find.byWidget(rebuiltConfirmButton));
         await tester.pump(Duration.zero);
@@ -278,8 +276,7 @@ void main() {
         check(store.unreads.isUnread(200)).equals(false);
         connection.takeRequests();
 
-        // After 5s backoff, replay fetches unread matches forward from anchor=100
-        // (never touching <= 100) and sends /messages/flags strictly for (100, 200]!
+        // Retry only the part of the range the server has not processed.
         connection.prepare(json: GetMessagesResult(
           anchor: 100,
           foundNewest: true,

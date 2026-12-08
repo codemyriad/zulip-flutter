@@ -207,16 +207,10 @@ class MalformedServerResponseException extends ServerException {
               httpStatus, causeException.toString()));
 }
 
-/// Whether a request that failed with [error] is worth retrying,
-/// as by a loop that retries with backoff until a request succeeds.
+/// Whether retrying a request that failed with [error] may succeed.
 ///
-/// This is true for errors that may go away on their own:
-/// network failures, server errors, rate limiting,
-/// and non-JSON malformed responses (as from a captive portal on the network).
-/// It's false for other errors, like a 4xx error for a bad narrow,
-/// valid JSON that failed response parsing (`data != null`),
-/// which retrying won't fix,
-/// and errors from bugs in our code, which shouldn't be retried silently.
+/// A non-JSON response may come from a captive portal. A JSON response
+/// that fails to parse generally won’t change on retry.
 bool isRetryableRequestError(Object error) {
   switch (error) {
     case NetworkException(:final cause):

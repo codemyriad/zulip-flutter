@@ -564,7 +564,7 @@ void main() {
       final dm2 = eg.dmMessage(id: 6, from: eg.selfUser, to: [eg.otherUser], timestamp: nowSec - 90);
       final sm1 = eg.streamMessage(id: 7, stream: channel, topic: 'alpha', sender: eg.selfUser, timestamp: nowSec - 80);
 
-      // Seed Stage-1 server snapshot + initial DB epoch via real poll batch so continue path activates.
+      // Poll once so the next start can resume the same epoch.
       final snap = eg.initialSnapshot(
         queueId: 'q1',
         lastEventId: 10,
@@ -584,7 +584,6 @@ void main() {
       final writer1 = global.backend.messageDbWriterForAccount(eg.selfAccount.id);
       await writer1.drainForTesting();
 
-      // Deliver events through UpdateMachine.poll() so Stage-1 & message DB stay synchronized.
       um1.conn.prepare(delay: Duration.zero, json: {
         'result': 'success',
         'msg': '',
@@ -952,7 +951,6 @@ void main() {
       final writer1 = global.backend.messageDbWriterForAccount(eg.selfAccount.id);
       await writer1.drainForTesting();
 
-      // Deliver events 11 and 12 through poll so stage-1 ack is 12.
       um1.conn.prepare(delay: Duration.zero, json: {
         'result': 'success',
         'msg': '',
@@ -972,7 +970,7 @@ void main() {
         ..where((a) => a.accountId.equals(eg.selfAccount.id))).getSingle();
       check(acct1.appliedThroughEventId).equals(12);
 
-      // Simulate crash between files with DB ahead of stage-1 ack (appliedThrough=13 > ack=12).
+      // The cache has event 13, but the queue has only acknowledged 12.
       await um1.store.handleEventBatch([
         MessageEvent(id: 13, localMessageId: null, message: m3),
       ], lastEventId: 13);
@@ -1032,7 +1030,7 @@ void main() {
         ..orderBy([(m) => OrderingTerm.asc(m.id)])).get();
       check(rowsAfterDelete.map((r) => r.id)).deepEquals([2, 3]);
 
-      // Simulate crash with stage-1 ahead of DB (lost DB commit of batch 14 containing delete of m1).
+      // The queue acknowledged event 14, but the cache missed its deletion of m1.
       await db.transaction(() async {
         await applyMessageEffectToDb(
           db,

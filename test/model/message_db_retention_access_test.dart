@@ -421,7 +421,7 @@ void main() {
       setup2.um.dispose();
     }));
 
-    test('persisted restart (continue path after Stage-1 replay) purges lost channel and checks display filter', () => awaitFakeAsync((async) async {
+    test('resuming the queue purges a channel made inaccessible during replay', () => awaitFakeAsync((async) async {
       UpdateMachine.debugEnableFetchEmojiData = false;
       final secret = eg.stream(streamId: 10, name: 'Secret', inviteOnly: true);
       final kept = eg.stream(streamId: 12, name: 'Kept', inviteOnly: false);
@@ -444,7 +444,7 @@ void main() {
       await writer1.drainForTesting();
       setup1.um.dispose();
 
-      // Persist an older Stage-1 snapshot and replay an access-revoking event.
+      // Persist an older snapshot and replay an access-revoking event.
       final persistedSnap = eg.initialSnapshot(
         queueId: 'q1',
         lastEventId: 10,
@@ -575,7 +575,7 @@ void main() {
       await writer.drainForTesting();
       setup1.um.dispose();
 
-      // Persist Stage-1 snapshot at event 10 (without `secretNew`).
+      // Persist snapshot at event 10 (without `secretNew`).
       final persistedSnap = eg.initialSnapshot(
         queueId: 'q1',
         lastEventId: 10,

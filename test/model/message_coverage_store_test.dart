@@ -777,8 +777,7 @@ void main() {
         await seedView.fetchInitial();
         seedView.dispose();
 
-        // Open at NumericAnchor(150) while offline -> shows [50..250]? Wait: before=100, after=100 -> [50..250].
-        // With 250 messages, NumericAnchor(120) -> [20..220], so both ends have more!
+        // At anchor 120 the local page spans 20 through 220, with more on both sides.
         final view = MessageListView.init(
           store: store, narrow: narrow, anchor: const NumericAnchor(120));
         addTearDown(view.dispose);
@@ -995,8 +994,7 @@ void main() {
         check(liveView.messages.last.id).equals(250);
         check(liveView.haveNewest).isTrue();
 
-        // Case 2: stale chain -> local pagination during revalidation, then
-        // network catch-up from networkOldestId=20 when online again.
+        // With stale coverage, fetchNewer shows saved messages before its request completes.
         await store.handleEvent(eg.messageEvent(
           eg.streamMessage(id: 250, stream: stream, topic: 'topic')));
         store.debugCoverage.beginEpoch(maxMessageId: 250, lastLiveAt: 1000, now: 2000);
@@ -1009,11 +1007,6 @@ void main() {
         check(staleView.revalidation).equals(RevalidationState.failing);
         check(staleView.messages.first.id).equals(20);
 
-        // Local fetchOlder loads [1..19] while offline (stale, so haveOldest=false? Wait:
-        // reachesOldest is true on [0, 250], so haveOldest=true; let's test fetchNewer too!).
-        // Actually for stale, haveNewest is false while atKnownNewest is true, so let's
-        // test fetchOlder when stale has a gap or test fetchNewer catch-up!
-        // Here we just verify revalidation succeeds and fetchNewer refreshes [221..250].
         connection.prepare(json: eg.getMessagesResult(
           anchor: const NumericAnchor(120),
           foundOldest: false,
@@ -1028,7 +1021,7 @@ void main() {
         check(staleView.revalidation).equals(RevalidationState.none);
         check(staleView.haveNewest).isFalse();
 
-        // Now fetchNewer: loads [221..250] locally AND refreshes from network anchor 220.
+        // Refresh from 220, the previous page’s newest message.
         connection.prepare(
           delay: const Duration(milliseconds: 100),
           json: eg.getMessagesResult(
@@ -1076,7 +1069,7 @@ void main() {
       await seedView.fetchInitial();
       seedView.dispose();
 
-      // Case 1: racing message event arrives while revalidation is in flight -> NOT reported.
+      // The event arrives before revalidation finishes.
       final racingView = MessageListView.init(
         store: store, narrow: narrow, anchor: AnchorCode.newest);
       addTearDown(racingView.dispose);
@@ -1161,8 +1154,7 @@ void main() {
       await store.addStream(stream);
       await store.addSubscription(eg.subscription(stream));
 
-      // Pagination fetchOlder with includeAnchor: false returning numBefore=2 messages [8, 9]
-      // anchored at 10 must record lo=8 (NOT shift lo to 9 as if anchor 10 consumed a slot).
+      // Without the anchor in the response, both slots hold older messages.
       final ticket = store.openFetchTicket(channelId: stream.streamId);
       try {
         store.reconcileMessages(

@@ -70,7 +70,7 @@ void main() {
   }
 
   group('event batch atomic commit and fallback', () {
-    test('poll commits inserts, updates, reactions, flags, deletes, watermark, coverage, and stage 1', () => awaitFakeAsync((async) async {
+    test('poll commits messages, watermark, coverage, and event log together', () => awaitFakeAsync((async) async {
       final (:globalStore, :connection) = await prepareStore();
       final machines = <UpdateMachine>[];
       try {
@@ -198,7 +198,6 @@ void main() {
         check(await loadStoredRow(db, eg.selfAccount.id, 102)).isNull();
         check(accountRow.totalBodyBytes).equals(row101.bodyBytes + row103.bodyBytes);
 
-        // Stage-1 snapshot + batch committed cleanly on the same poll.
         check(globalStore.backend.serverSnapshotOf(eg.selfAccount.id)?.lastEventId).equals(17);
         check(globalStore.backend.serverEventBatchesOf(eg.selfAccount.id)).length.equals(1);
 
@@ -266,8 +265,7 @@ void main() {
         check(accountBefore.appliedThroughEventId).equals(12);
         um1.store.dispose();
 
-        // Seed Stage-1 behind MessageDatabase (only snapshot at ackEventId = 10),
-        // so catchup poll redelivers events 11 and 12 alongside new event 13.
+        // Resume polling at event 10, two events behind the message cache.
         globalStore.clearCachedApiConnections();
         final connection2 = globalStore.apiConnectionFromAccount(eg.selfAccount) as FakeApiConnection;
         final msg103 = eg.streamMessage(id: 103, stream: stream, topic: 'alpha', content: '<p>msg 103</p>');
@@ -303,7 +301,7 @@ void main() {
         check(um2.store.confirmed).isTrue();
         check(um2.store.debugCoverageThroughEventId).equals(13);
 
-        // In SQLite, 101 and 102 were NOT duplicated in totalBodyBytes, and 103 was added once.
+        // In SQLite, 101 and 102 were not counted twice in totalBodyBytes, and 103 was added once.
         final row103 = await loadStoredRow(db, eg.selfAccount.id, 103);
         check(row103).isNotNull();
         final accountAfter = await (db.select(db.messageDbAccounts)
@@ -407,7 +405,7 @@ void main() {
       }
     }));
 
-    test('DB write failure poisons writer, falls back to stage 1, and still executes removalOnly deletes', () => awaitFakeAsync((async) async {
+    test('failed batch write preserves event logging and removal-only deletes', () => awaitFakeAsync((async) async {
       final (:globalStore, :connection) = await prepareStore();
       final machines = <UpdateMachine>[];
       try {
@@ -454,7 +452,6 @@ void main() {
         um.debugAdvanceLoop();
         async.elapse(Duration.zero);
 
-        // Writer poisoned, dbActive false, Stage-1 still appended cleanly, non-view coverage dropped!
         check(um.store.dbActive).isFalse();
         check(um.store.debugCoverage.intervalsOf(CoverageKeys.channel(stream.streamId))).isEmpty();
         check(globalStore.backend.messageDbWriterForAccount(eg.selfAccount.id).isPoisoned).isTrue();
@@ -491,7 +488,7 @@ void main() {
       }
     }));
 
-    test('2-second timeout on DB write poisons writer and falls back to stage 1', () => awaitFakeAsync((async) async {
+    test('batch write timeout poisons the writer but preserves event logging', () => awaitFakeAsync((async) async {
       final (:globalStore, :connection) = await prepareStore();
       final machines = <UpdateMachine>[];
       try {
@@ -530,7 +527,7 @@ void main() {
         check(um.lastEventId).equals(11);
         check(globalStore.backend.serverSnapshotOf(eg.selfAccount.id)?.lastEventId).equals(11);
 
-        // Release gate: late timed-out job must NOT insert 101 or undo poisoning.
+        // Release gate: late timed-out job must not insert 101 or undo poisoning.
         globalStore.backend.messageDbWriteGate = null;
         gate.complete();
         await globalStore.backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();

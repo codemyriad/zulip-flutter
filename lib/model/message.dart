@@ -2593,10 +2593,8 @@ class MessageStoreImpl extends HasChannelStore
         _recordRecentlyCompletedNarrowTask(completedTask);
       }
     }
-    // Classify carried-over explicit message IDs BEFORE applying narrow tasks
-    // locally, and treat IDs already queued on this replacement store (e.g.
-    // restored from SQLite during init) as still pending so their DB rows are
-    // never misclassified as already read on the server.
+    // Classify explicit IDs before applying local narrow reads. IDs already
+    // restored from disk are still pending, even if they now appear read.
     final stillUnreadIds = <int>[];
     final alreadyReadOnServer = <int>[];
     for (final id in messageIds) {
@@ -2770,11 +2768,8 @@ class MessageStoreImpl extends HasChannelStore
       ..._liveMovesIntoScope,
     ];
 
-    // Classify persisted explicit message IDs BEFORE applying narrow overlays
-    // locally so IDs covered by a restored narrow keep their own pending rows
-    // until sent. If an unsent pending read was queued at `actionEventId` and a
-    // stored or live `remove read` event with `id > actionEventId` arrived, the
-    // newer `mark as unread` supersedes the older pending read.
+    // Classify explicit IDs before restoring narrow reads, which may cover
+    // the same IDs. A mark-unread event after the queued read supersedes it.
     final stillUnread = <int>[];
     final promotedFromFreshSnapshot = <int>{};
     final narrowRowIdsToDeleteAfterPromotion = <int>[];
@@ -3710,8 +3705,7 @@ class MessageStoreImpl extends HasChannelStore
                 );
               }
             } else if (pendingTaskToInsert.sentBridgeInfo case final bridgeInfo?) {
-              // Task completed over HTTP while its initial SQLite insert was
-              // still queued: insert the sent-overlay bridge row directly!
+              // The request finished before its insert; no further send is needed.
               final rowId = await db.insertPendingMarkReadNarrowInTxn(
                 accountId,
                 realmUrl: currentRealmUrl,
@@ -3918,10 +3912,8 @@ class MessageStoreImpl extends HasChannelStore
         }
         if (eligibleIds.isEmpty) return;
 
-        // Cached-only SQLite matches (e.g. muted wildcard mentions evicted from
-        // RAM and omitted from UnreadMessagesSnapshot.mentions) can still be
-        // present in Unreads topic/DM maps, or may have been loaded into
-        // `messages` RAM while this DB write was queued in FIFO; update both!
+        // A disk match can still count toward topic or DM unreads, or have entered
+        // memory while this write was queued.
         unreads.markMessagesAsReadLocally(
           eligibleIds,
           recordForUnknownOldUnreads: true,
@@ -7405,9 +7397,8 @@ class _MarkReadOnScrollQueue {
 
   Iterable<({int id, int token})> get entries => _queue;
 
-  /// Remove only entries whose current token matches [expectedTokensById], so a
-  /// message removed by an unread event and re-queued while an older HTTP
-  /// request was in flight is never consumed by the older completion!
+  /// Remove only entries matching [expectedTokensById].
+  /// An older response must not consume a read queued again for the same ID.
   List<int> removeMatchingTokens(Map<int, int> expectedTokensById) {
     if (expectedTokensById.isEmpty) return const [];
     final removed = <int>[];

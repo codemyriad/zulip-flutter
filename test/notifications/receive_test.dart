@@ -309,7 +309,6 @@ void main() {
         addTearDown(backend.closeMessageDb);
         final stream = eg.stream(streamId: 10, name: 'general');
 
-        // Session 1: User opens app online; snapshot + MessageDatabase epoch 1 are saved.
         final session1Global = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -326,8 +325,7 @@ void main() {
         );
         final session1Store = await session1Global.perAccount(eg.selfAccount.id);
         async.elapse(Duration.zero);
-        // Open channel:10 interval [101, ∞) in epoch 1 via an event at id 101,
-        // to also verify that post-watermark background prefetch closes it on cold start!
+        // Open channel coverage at 101; the later prefetch covers only one topic.
         final m101 = eg.streamMessage(id: 101, stream: stream, topic: 'other', content: '<p>At 101</p>');
         final raw101 = jsonDecode(jsonEncode(eg.messageEvent(m101))) as Map<String, dynamic>;
         raw101['id'] = 3;
@@ -340,9 +338,8 @@ void main() {
         check(mEarly.id).equals(95);
         session1Global.dispose();
 
-        // Session 2: App is terminated (no PerAccountStore loaded). Background FCM arrives
-        // for message 150 in #general > deploy (while e.g. message 120 in #general > other
-        // happened on the server without being fetched).
+        // With the app stopped, a notification arrives for 150 in deploy.
+        // Message 120 in another topic was never fetched.
         final bgGlobal = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -379,7 +376,6 @@ void main() {
         check(testBinding.androidNotificationHost.takeNotifyCalls()).length.equals(2);
         check(bgConn.takeRequests()).length.equals(1);
 
-        // Duplicate background notification for 150 skips network (already covered in DB!).
         testBinding.firebaseMessaging.onBackgroundMessage.add(fcm);
         async.elapse(Duration.zero);
         await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
@@ -388,8 +384,7 @@ void main() {
         testBinding.customGlobalStore = null;
         bgGlobal.dispose();
 
-        // Session 3: User goes OFFLINE in the subway and cold-starts the app by tapping
-        // the notification!
+        // Restart offline.
         final coldOfflineGlobal = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -404,14 +399,12 @@ void main() {
         async.elapse(Duration.zero);
         offlineConn.takeRequests();
 
-        // Verify channel:10's old open interval [101, ∞) was closed at highWater (101)
-        // rather than falsely claiming [101, 150] (which would miss message 120 in 'other')!
+        // Extending channel coverage to 150 would hide the gap in the other topic.
         final channelChains = offlineStore.debugCoverage.chains(
           CoverageKeys.channel(stream.streamId));
         check(channelChains.single.isOpen).isFalse();
         check(channelChains.single.hi).equals(101);
 
-        // Open MessageListView for #general > deploy anchored at 150 while completely offline!
         offlineConn.clearPreparedResponses();
         offlineConn.prepare(httpException: const SocketException('offline'));
         final view = MessageListView.init(
@@ -425,7 +418,6 @@ void main() {
         check(view.fetched).isTrue();
         check(view.messages.map((m) => m.id)).deepEquals([148, 149, 150]);
 
-        // Offline FTS search also finds the background-prefetched notification message!
         final searchRes = await offlineStore.searchSavedMessages(
           query: 'UniqueOfflineToken42',
           limit: 20,
@@ -442,7 +434,6 @@ void main() {
         addTearDown(backend.closeMessageDb);
         final legacyAccount = eg.selfAccount.copyWith(zulipFeatureLevel: 467);
 
-        // Session 1: Initialize account in MessageDatabase.
         final session1Global = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -462,7 +453,7 @@ void main() {
         await backend.messageDbWriterForAccount(legacyAccount.id).drainForTesting();
         session1Global.dispose();
 
-        // Session 2: Unloaded background legacy plaintext DM notification arrives.
+        // Deliver the legacy plaintext notification with no account store loaded.
         final bgGlobal = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -493,7 +484,6 @@ void main() {
         testBinding.customGlobalStore = null;
         bgGlobal.dispose();
 
-        // Session 3: Offline cold start opens the DM conversation from cache.
         final coldGlobal = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -570,7 +560,6 @@ void main() {
         async.elapse(const Duration(milliseconds: 600));
         await globalStore.backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
 
-        // Coalesced into a single getMessages request; both messages stored!
         check(connection.takeRequests()).length.equals(1);
         check(store.messages.keys).contains(150);
         check(store.messages.keys).contains(151);
@@ -657,14 +646,13 @@ void main() {
       check(ackHandled).isTrue();
     });
 
-    test('background notification falls back to unloaded DB prefetch when IsolateNameServer holds a dead port', () =>
+    test('dead main-isolate port: background handler prefetches directly', () =>
       runWithAvatarHttp(() => awaitFakeAsync(initialTime: baseTime, (async) async {
         setupNotifTestEnvironment();
         final stream = eg.stream(streamId: 10, name: 'general');
         final backend = TestGlobalStoreBackend();
         addTearDown(backend.closeMessageDb);
 
-        // Session 1: Initialize account in MessageDatabase.
         final session1Global = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -683,8 +671,7 @@ void main() {
         await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
         session1Global.dispose();
 
-        // Simulate a cached Android OS process after MainActivity was destroyed
-        // without unregistering its ReceivePort, then an FCM background isolate runs.
+        // Android kept the process and port after destroying the activity.
         final bgGlobal = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -731,7 +718,6 @@ void main() {
         testBinding.customGlobalStore = null;
         bgGlobal.dispose();
 
-        // Cold-start offline and verify message 175 is immediately available!
         final offlineGlobal = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -780,7 +766,7 @@ void main() {
         }, () => stalledClient);
       }));
 
-    test('background notification for newly created private channel survives offline cold start and >24h snapshot replacement', () =>
+    test('new private channel stays cached across offline restart and snapshot replacement', () =>
       runWithAvatarHttp(() => awaitFakeAsync(
         initialTime: baseTime,
         flushTimeout: const Duration(days: 3),
@@ -796,7 +782,7 @@ void main() {
         final backend = TestGlobalStoreBackend();
         addTearDown(backend.closeMessageDb);
 
-        // Session 1 (Day 0): App runs before #GoCassini exists.
+        // The saved snapshot predates the channel.
         final session1Global = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -858,7 +844,6 @@ void main() {
         testBinding.customGlobalStore = null;
         bgGlobal.dispose();
 
-        // Phase A: Cold-start completely OFFLINE (#GoCassini is not in the persisted snapshot yet!).
         final offlineGlobal = await createConfiguredStore(
           backend: backend,
           messageDatabase: true,
@@ -896,9 +881,7 @@ void main() {
         testBinding.customGlobalStore = null;
         offlineGlobal.dispose();
 
-        // Phase B (>24h later): User opens app briefly ONLINE (>24h persisted load followed
-        // immediately by /register replacement with protected-history #GoCassini), then goes
-        // offline without opening #GoCassini > Gadget first!
+        // Replace the day-old snapshot online, then disconnect without opening the topic.
         async.elapse(const Duration(days: 2));
         final onlineThenOfflineGlobal = await createConfiguredStore(
           backend: backend,
@@ -990,7 +973,6 @@ void main() {
             channels: [
               UnreadChannelSnapshot(streamId: general.streamId, topic: TopicName('deploy'), unreadMessageIds: [302]),
               UnreadChannelSnapshot(streamId: alerts.streamId, topic: TopicName('pager'), unreadMessageIds: [220]),
-              // Unfollowed, non-mentioned channel unread — must NOT be prefetched.
               UnreadChannelSnapshot(streamId: general.streamId, topic: TopicName('chatter'), unreadMessageIds: [290]),
             ],
             mentions: [302],
@@ -1021,8 +1003,6 @@ void main() {
         // 1 register + 1 events + 3 getMessages (chatter topic 290 was skipped).
         check(requests).length.equals(5);
 
-        // Verify all 3 conversations (with preceding context!) are available offline,
-        // while unfollowed 'chatter' is not cached.
         final dmNarrow = DmNarrow.withUser(eg.otherUser.userId, selfUserId: eg.selfUser.userId);
         final mentionWin = await store.localWindowAsync(
           TopicNarrow(general.streamId, TopicName('deploy')),
@@ -1056,7 +1036,6 @@ void main() {
           afterFailure: true,
         )).isNull();
 
-        // Calling maybePrefetchUnreadNotifications again when already covered makes zero HTTP requests.
         await um.maybePrefetchUnreadNotifications();
         check(conn.takeRequests()).isEmpty();
 
@@ -1134,13 +1113,12 @@ void main() {
           delay: const Duration(seconds: 30),
           json: {'result': 'success', 'msg': '', 'events': <Object>[], 'queue_id': 'q1'},
         );
-        // 400 is in a protected-history channel: historyLimited: true with <50 messages!
+        // The short page is the entire visible history for this channel.
         conn.prepare(json: eg.newestGetMessagesResult(
           foundOldest: true,
           historyLimited: true,
           messages: [privCtx, privMsg],
         ).toJson()..['anchor'] = 400);
-        // Followed topic #edible > ops (350) and global-push-inherited #announcements > release (310) MUST still be prefetched!
         conn.prepare(json: eg.newestGetMessagesResult(foundOldest: true, messages: [opsCtx, opsMsg]).toJson()..['anchor'] = 350);
         conn.prepare(json: eg.newestGetMessagesResult(foundOldest: true, messages: [annCtx, annMsg]).toJson()..['anchor'] = 310);
 
@@ -1174,14 +1152,13 @@ void main() {
         check(annWin).isNotNull();
         check(annWin!.messages.map((m) => m.id)).deepEquals([309, 310]);
 
-        // Re-running maybePrefetchUnreadNotifications does NOT re-fetch the historyLimited topic!
         await um.maybePrefetchUnreadNotifications();
         check(conn.takeRequests()).isEmpty();
 
         store.dispose();
       }));
 
-    test('live MessageEvent in followed topic prefetches context so offline open never shows a 1-message island', () =>
+    test('live message in a followed topic gets context for offline reading', () =>
       awaitFakeAsync(initialTime: baseTime, (async) async {
         UpdateMachine.debugEnableFetchEmojiData = false;
         addTearDown(() => UpdateMachine.debugEnableFetchEmojiData = true);
@@ -1225,7 +1202,7 @@ void main() {
           'events': [eg.messageEvent(liveMsg1).toJson()],
           'queue_id': 'q1',
         });
-        // Poll 2 delivers liveMsg2 (501); since 498..500 reached oldest, NO second getMessages is needed!
+        // The previous fetch reached the oldest message, so 501 needs no second fetch.
         conn.prepare(
           delay: const Duration(milliseconds: 100),
           json: {
@@ -1272,7 +1249,7 @@ void main() {
         store.dispose();
       }));
 
-    test('background push waking process during BAD_EVENT_QUEUE_ID reload retries on new store, and active Android notifications recover on reconnect', () =>
+    test('expired queue: replacement retries prefetch for an active notification', () =>
       runWithAvatarHttp(() => awaitFakeAsync(initialTime: baseTime, (async) async {
         setupNotifTestEnvironment();
         UpdateMachine.debugEnablePrefetchUnreadNotifications = true;
@@ -1307,7 +1284,7 @@ void main() {
         final initConn = oldStore.connection as FakeApiConnection;
         initConn.clearPreparedResponses();
 
-        // oldStore's getMessages takes 100ms, so oldStore.dispose() during _reloadPerAccount aborts/supersedes it!
+        // Keep the prefetch in flight during store replacement.
         initConn.prepare(
           delay: const Duration(milliseconds: 100),
           httpException: const SocketException('aborted by store replacement'),
@@ -1316,9 +1293,7 @@ void main() {
         final ctxMsg = eg.streamMessage(id: 599, stream: edible, topic: 'ops', content: '<p>Prior context</p>');
         final notifMsg = eg.streamMessage(id: 600, stream: edible, topic: 'ops', content: '<p>Urgent ops update</p>');
 
-        // Prepare replacement store load (allowPersisted: false) triggered by _reloadPerAccount!
-        // Even if message 600 was already marked read on desktop (unreadMsgs empty!),
-        // both the pending prefetch handoff AND active Android shade notification cover it!
+        // The notification is still active, but the fresh snapshot has no unreads.
         final snap2 = eg.initialSnapshot(
           queueId: 'q-fresh',
           lastEventId: 20,
@@ -1347,7 +1322,6 @@ void main() {
         testBinding.firebaseMessaging.onMessage.add(fcm);
         async.flushMicrotasks();
 
-        // Simulate poll waking and receiving BAD_EVENT_QUEUE_ID while notification prefetch is in flight on oldStore!
         oldStore.updateMachine!
           ..debugPrepareLoopError(eg.apiExceptionBadEventQueueId())
           ..debugAdvanceLoop();
@@ -1362,7 +1336,6 @@ void main() {
         await backend.messageDbWriterForAccount(eg.selfAccount.id).drainForTesting();
         async.elapse(Duration.zero);
 
-        // Verify offline open at NumericAnchor(600) has BOTH 599 (context) and 600 (notified message)!
         final reloadConn = reloadedStore.connection as FakeApiConnection;
         reloadConn.clearPreparedResponses();
         reloadConn.prepare(httpException: const SocketException('offline'));
