@@ -192,6 +192,9 @@ as `flutter analyze` would.  When editing a test file, the IDE can also
 run individual tests for you.
 See [upstream docs on `flutter test`][flutter-cookbook-unit-tests].
 
+For a device test of cold startup, saved conversations, and read-state sync,
+see [Testing offline reading](docs/howto/offline-reading.md).
+
 [flutter-cookbook-unit-tests]: https://docs.flutter.dev/cookbook/testing/unit/introduction
 
 
