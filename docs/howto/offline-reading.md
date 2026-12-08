@@ -1,40 +1,31 @@
 # Testing offline reading
 
-Start with a test account that has an unread message. Keep the web app open on
-another device so you can change the conversation and check what the server
-knows while the phone is disconnected.
+Use an account with an unread channel message. Sign in to the same account
+on the web to check read state while the phone is offline. Leave the test
+conversation closed on the web so the browser won’t mark it as read.
 
-1. Sign in on the phone while online. Under **Settings → Experimental features**,
-   turn on `messageDatabase` (off by default). Set **Mark messages as read on
-   scroll** to **Never** so viewing the test topic won’t mark it as read yet.
-   Open the topic and a DM and let their messages load. If testing images, open a message with an image and
-   wait until it appears.
-2. Disconnect the phone from both Wi-Fi and mobile data. Quit and reopen the
-   app, without logging out or clearing app data. Reopen the conversations.
-   Check that you can read the saved messages and distinguish them from live
-   results. The cache is not a full download of the account: reaching the end
-   of saved history does not necessarily mean reaching the first message.
-3. Mark the topic as read on the phone. Check that the local unread
-   count changes but the message is still unread on the web. Quit and reopen
-   the phone app again, still offline. From the web, send another message to
-   the topic.
-4. Reconnect the phone. Check that the new message appears, the saved-data
-   notice clears, and the original message becomes read on the web. This
-   exercises two different paths: catching up on server events and sending a
-   pending local action. It doesn't test sending new messages while offline.
+1. With the phone online, enable `messageDatabase` under **Settings →
+   Experimental features**. Set **Mark messages as read on scroll** to
+   **Never**. Open the unread topic and a DM. Wait for their messages and
+   any images you want to test to load.
+2. Turn off Wi-Fi and mobile data. Quit and reopen the app without logging
+   out. Open both conversations. Check that the saved messages are readable,
+   the app identifies them as saved, and any images you loaded appear.
+   Older history may be missing.
+3. Mark the topic as read on the phone. Its unread count should drop on the
+   phone but not on the web. Restart the phone app offline and check that
+   the topic stays read. Send a new message to the topic from another account.
+4. Reconnect the phone. Check that the new message appears, the saved-message
+   notice clears, and the original message is now read on the web.
 
 ## What the setting controls
 
-`messageDatabase` enables storing indexed message history and tracking which
-ranges are available in a conversation. Saved topics and local message search
-use that data too. It is not a switch for all persistent storage:
+`messageDatabase` is off by default. It saves message history for offline
+reading, topic lists, and search. Even with it off, the app keeps:
 
-* With the flag off, the app still saves the account's register snapshot and
-  subsequent event batches to resume the event queue on startup. Message
-  events in that log can contain message bodies.
-* Fetched images have a separate per-account disk cache. Pending mark-as-read
-  actions also persist independently of the flag. Turning off message history
-  is not the same as logging out.
-* Logging out removes the account's cached data and pending reads. If testing
-  two accounts, log out of just one and check that the other account can still
-  reopen its saved conversations.
+* The account snapshot and event log used to resume the event queue.
+  Message events can include message bodies.
+* Cached images and pending mark-as-read requests.
+
+Logging out clears these for that account. To test with two accounts, log
+out of one and check that the other can still open its saved conversations.
