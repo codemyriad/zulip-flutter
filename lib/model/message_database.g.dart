@@ -5426,10 +5426,11 @@ class $$MessageDbAccountsTableTableManager
                   getPrefetchedDataCallback: (items) async {
                     return [
                       if (storedMessagesRefs)
-                        await $_getPrefetchedData<
+                        await $_getPrefetchedDataByColumns<
                           MessageDbAccount,
                           $MessageDbAccountsTable,
-                          StoredMessage
+                          StoredMessage,
+                          $StoredMessagesTable
                         >(
                           currentTable: table,
                           referencedTable: $$MessageDbAccountsTableReferences
@@ -5440,17 +5441,16 @@ class $$MessageDbAccountsTableTableManager
                                 table,
                                 p0,
                               ).storedMessagesRefs,
-                          referencedItemsForCurrentItem:
-                              (item, referencedItems) => referencedItems.where(
-                                (e) => e.accountId == item.accountId,
-                              ),
+                          currentColumn: 'account_id',
+                          referencedColumn: 'account_id',
                           typedResults: items,
                         ),
                       if (coverageIntervalsRefs)
-                        await $_getPrefetchedData<
+                        await $_getPrefetchedDataByColumns<
                           MessageDbAccount,
                           $MessageDbAccountsTable,
-                          StoredCoverageInterval
+                          StoredCoverageInterval,
+                          $CoverageIntervalsTable
                         >(
                           currentTable: table,
                           referencedTable: $$MessageDbAccountsTableReferences
@@ -5461,17 +5461,16 @@ class $$MessageDbAccountsTableTableManager
                                 table,
                                 p0,
                               ).coverageIntervalsRefs,
-                          referencedItemsForCurrentItem:
-                              (item, referencedItems) => referencedItems.where(
-                                (e) => e.accountId == item.accountId,
-                              ),
+                          currentColumn: 'account_id',
+                          referencedColumn: 'account_id',
                           typedResults: items,
                         ),
                       if (messageDbChannelsRefs)
-                        await $_getPrefetchedData<
+                        await $_getPrefetchedDataByColumns<
                           MessageDbAccount,
                           $MessageDbAccountsTable,
-                          MessageDbChannel
+                          MessageDbChannel,
+                          $MessageDbChannelsTable
                         >(
                           currentTable: table,
                           referencedTable: $$MessageDbAccountsTableReferences
@@ -5482,10 +5481,8 @@ class $$MessageDbAccountsTableTableManager
                                 table,
                                 p0,
                               ).messageDbChannelsRefs,
-                          referencedItemsForCurrentItem:
-                              (item, referencedItems) => referencedItems.where(
-                                (e) => e.accountId == item.accountId,
-                              ),
+                          currentColumn: 'account_id',
+                          referencedColumn: 'account_id',
                           typedResults: items,
                         ),
                     ];
@@ -7877,10 +7874,11 @@ class $$ServerSnapshotsTableTableManager
                   getPrefetchedDataCallback: (items) async {
                     return [
                       if (serverSnapshotBlobsRefs)
-                        await $_getPrefetchedData<
+                        await $_getPrefetchedDataByColumns<
                           ServerSnapshot,
                           $ServerSnapshotsTable,
-                          ServerSnapshotBlob
+                          ServerSnapshotBlob,
+                          $ServerSnapshotBlobsTable
                         >(
                           currentTable: table,
                           referencedTable: $$ServerSnapshotsTableReferences
@@ -7891,17 +7889,16 @@ class $$ServerSnapshotsTableTableManager
                                 table,
                                 p0,
                               ).serverSnapshotBlobsRefs,
-                          referencedItemsForCurrentItem:
-                              (item, referencedItems) => referencedItems.where(
-                                (e) => e.accountId == item.accountId,
-                              ),
+                          currentColumn: 'account_id',
+                          referencedColumn: 'account_id',
                           typedResults: items,
                         ),
                       if (serverEventBatchesRefs)
-                        await $_getPrefetchedData<
+                        await $_getPrefetchedDataByColumns<
                           ServerSnapshot,
                           $ServerSnapshotsTable,
-                          ServerEventBatch
+                          ServerEventBatch,
+                          $ServerEventBatchesTable
                         >(
                           currentTable: table,
                           referencedTable: $$ServerSnapshotsTableReferences
@@ -7912,10 +7909,8 @@ class $$ServerSnapshotsTableTableManager
                                 table,
                                 p0,
                               ).serverEventBatchesRefs,
-                          referencedItemsForCurrentItem:
-                              (item, referencedItems) => referencedItems.where(
-                                (e) => e.accountId == item.accountId,
-                              ),
+                          currentColumn: 'account_id',
+                          referencedColumn: 'account_id',
                           typedResults: items,
                         ),
                     ];
