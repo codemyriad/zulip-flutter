@@ -175,7 +175,7 @@ void main() {
 
     await tester.pump(const Duration(milliseconds: 1));
     check(find.byType(ZulipBanner)).findsOne();
-    check(find.textContaining('Updating… Showing messages saved')).findsOne();
+    check(find.textContaining('Updating… Last synced')).findsOne();
 
     await tester.pump(const Duration(milliseconds: 1500));
     await tester.pump();
@@ -214,7 +214,7 @@ void main() {
 
     check(find.text('offline msg')).findsOne();
     check(find.byType(ZulipBanner)).findsOne();
-    check(find.textContaining('Offline. Showing messages saved on this device, last updated')).findsOne();
+    check(find.textContaining('Offline. Last synced')).findsOne();
 
     await unmountApp(tester);
   });
@@ -260,7 +260,7 @@ void main() {
 
     await tester.pump(const Duration(milliseconds: 3000));
     check(find.byType(ZulipBanner)).findsOne();
-    check(find.textContaining('Updating… Showing messages saved')).findsOne();
+    check(find.textContaining('Updating… Last synced')).findsOne();
 
     store.debugSetConfirmed(true);
     await tester.pump();
@@ -305,7 +305,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
     await tester.pump();
 
-    check(find.text('Newer messages, including the one you opened, aren’t available offline')).findsOne();
+    check(find.text('That message isn’t available offline. Showing older messages.')).findsOne();
     check(find.text('Can’t load older messages offline')).findsOne();
 
     await unmountApp(tester);
@@ -541,9 +541,9 @@ void main() {
 
     void checkOfflineUiPresent() {
       check(find.byType(ZulipBanner)).findsOne();
-      check(find.textContaining('Offline. Showing messages saved on this device, last updated')).findsOne();
+      check(find.textContaining('Offline. Last synced')).findsOne();
       check(find.textContaining('Updating…')).findsNothing();
-      check(find.text('Newer messages, including the one you opened, aren’t available offline')).findsOne();
+      check(find.text('That message isn’t available offline. Showing older messages.')).findsOne();
       check(find.text('Can’t load older messages offline')).findsOne();
     }
 
@@ -643,7 +643,7 @@ void main() {
     final pageState = tester.state<MessageListPageState>(find.byType(MessageListPage));
     check(pageState.model!.messages.first.id).equals(2);
     check(find.byType(ZulipBanner)).findsOne();
-    check(find.textContaining('Offline. Showing messages saved on this device')).findsOne();
+    check(find.textContaining('Offline. Last synced')).findsOne();
 
     conn.prepare(
       json: GetMessagesResult(

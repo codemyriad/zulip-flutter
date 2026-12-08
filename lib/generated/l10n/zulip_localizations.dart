@@ -1355,7 +1355,7 @@ abstract class ZulipLocalizations {
   /// **'No search results.'**
   String get emptyMessageListSearch;
 
-  /// Text shown with a loading indicator in the message list, or a channel's topic list, when loading messages or topics from the server keeps failing, as when the device is offline.
+  /// Shown while retrying a message list or topic list request.
   ///
   /// In en, this message translates to:
   /// **'Can’t connect. Retrying…'**
@@ -2507,64 +2507,64 @@ abstract class ZulipLocalizations {
   /// **'There are no topics here yet.'**
   String get topicListEmptyPlaceholderHeader;
 
-  /// Banner shown when a message list has shown local data for at least 3 seconds while revalidating online, without a known age.
+  /// Message list banner while checking for updates. The age of the saved messages is unknown.
   ///
   /// In en, this message translates to:
-  /// **'Updating… Showing messages saved on this device.'**
+  /// **'Updating… Showing saved messages.'**
   String get messageListBannerUpdatingNoAge;
 
-  /// Banner shown when a message list has shown local data for at least 3 seconds while revalidating online, when saved messages were verified less than a minute ago.
+  /// Message list banner while checking for updates. The time refers to the last sync with the server.
   ///
   /// In en, this message translates to:
-  /// **'Updating… Showing messages saved on this device, last updated just now.'**
+  /// **'Updating… Last synced just now.'**
   String get messageListBannerUpdatingJustNow;
 
-  /// Banner shown when a message list has shown local data for at least 3 seconds while revalidating online, when saved messages were verified minutes ago.
+  /// Message list banner while checking for updates. The time refers to the last sync with the server.
   ///
   /// In en, this message translates to:
-  /// **'Updating… Showing messages saved on this device, last updated {minutes, plural, =1{1 minute} other{{minutes} minutes}} ago.'**
+  /// **'Updating… Last synced {minutes, plural, =1{1 minute} other{{minutes} minutes}} ago.'**
   String messageListBannerUpdatingMinutesAgo(int minutes);
 
-  /// Banner shown when a message list has shown local data for at least 3 seconds while revalidating online, when saved messages were verified hours ago.
+  /// Message list banner while checking for updates. The time refers to the last sync with the server.
   ///
   /// In en, this message translates to:
-  /// **'Updating… Showing messages saved on this device, last updated {hours, plural, =1{1 hour} other{{hours} hours}} ago.'**
+  /// **'Updating… Last synced {hours, plural, =1{1 hour} other{{hours} hours}} ago.'**
   String messageListBannerUpdatingHoursAgo(int hours);
 
-  /// Banner shown when a message list has shown local data for at least 3 seconds while revalidating online, when saved messages were verified days ago.
+  /// Message list banner while checking for updates. The time refers to the last sync with the server.
   ///
   /// In en, this message translates to:
-  /// **'Updating… Showing messages saved on this device, last updated {days, plural, =1{1 day} other{{days} days}} ago.'**
+  /// **'Updating… Last synced {days, plural, =1{1 day} other{{days} days}} ago.'**
   String messageListBannerUpdatingDaysAgo(int days);
 
-  /// Banner shown when revalidating a message list's local data fails offline, without a known age.
+  /// Message list banner when the server is unreachable. The age of the saved messages is unknown.
   ///
   /// In en, this message translates to:
-  /// **'Offline. Showing messages saved on this device.'**
+  /// **'Offline. Showing saved messages.'**
   String get messageListBannerOfflineNoAge;
 
-  /// Banner shown when revalidating a message list's local data fails offline, when saved messages were verified less than a minute ago.
+  /// Message list banner when the server is unreachable. The time refers to the last sync with the server.
   ///
   /// In en, this message translates to:
-  /// **'Offline. Showing messages saved on this device, last updated just now.'**
+  /// **'Offline. Last synced just now.'**
   String get messageListBannerOfflineJustNow;
 
-  /// Banner shown when revalidating a message list's local data fails offline, when saved messages were verified minutes ago.
+  /// Message list banner when the server is unreachable. The time refers to the last sync with the server.
   ///
   /// In en, this message translates to:
-  /// **'Offline. Showing messages saved on this device, last updated {minutes, plural, =1{1 minute} other{{minutes} minutes}} ago.'**
+  /// **'Offline. Last synced {minutes, plural, =1{1 minute} other{{minutes} minutes}} ago.'**
   String messageListBannerOfflineMinutesAgo(int minutes);
 
-  /// Banner shown when revalidating a message list's local data fails offline, when saved messages were verified hours ago.
+  /// Message list banner when the server is unreachable. The time refers to the last sync with the server.
   ///
   /// In en, this message translates to:
-  /// **'Offline. Showing messages saved on this device, last updated {hours, plural, =1{1 hour} other{{hours} hours}} ago.'**
+  /// **'Offline. Last synced {hours, plural, =1{1 hour} other{{hours} hours}} ago.'**
   String messageListBannerOfflineHoursAgo(int hours);
 
-  /// Banner shown when revalidating a message list's local data fails offline, when saved messages were verified days ago.
+  /// Message list banner when the server is unreachable. The time refers to the last sync with the server.
   ///
   /// In en, this message translates to:
-  /// **'Offline. Showing messages saved on this device, last updated {days, plural, =1{1 day} other{{days} days}} ago.'**
+  /// **'Offline. Last synced {days, plural, =1{1 day} other{{days} days}} ago.'**
   String messageListBannerOfflineDaysAgo(int days);
 
   /// Edge notice shown when older messages cannot be fetched while offline.
@@ -2579,22 +2579,22 @@ abstract class ZulipLocalizations {
   /// **'Can’t load newer messages offline'**
   String get messageListCantLoadNewerOffline;
 
-  /// Edge notice shown when opening a message offline fell back to an older saved window.
+  /// Shown below older saved messages when the requested message is unavailable.
   ///
   /// In en, this message translates to:
-  /// **'Newer messages, including the one you opened, aren’t available offline'**
+  /// **'That message isn’t available offline. Showing older messages.'**
   String get messageListAnchorFallbackOffline;
 
-  /// Label text for a banner in a channel's topic list when it shows the topics that have messages saved on the device, because it has not yet been able to load the full topic list from the server.
+  /// Topic list banner while showing saved topics instead of the current list.
   ///
   /// In en, this message translates to:
-  /// **'Topics with messages saved on this device'**
+  /// **'Showing saved topics'**
   String get topicListBannerLabelShowingSavedTopics;
 
-  /// Label text for a banner in search results when showing matches from messages saved on the device, because the server could not be reached.
+  /// Search banner when results include only messages saved on this device.
   ///
   /// In en, this message translates to:
-  /// **'Results from messages saved on this device'**
+  /// **'Results from saved messages'**
   String get searchMessagesBannerLabelShowingSaved;
 }
 

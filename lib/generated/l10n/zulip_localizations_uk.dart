@@ -1459,11 +1459,11 @@ class ZulipLocalizationsUk extends ZulipLocalizations {
 
   @override
   String get messageListBannerUpdatingNoAge =>
-      'Updating… Showing messages saved on this device.';
+      'Updating… Showing saved messages.';
 
   @override
   String get messageListBannerUpdatingJustNow =>
-      'Updating… Showing messages saved on this device, last updated just now.';
+      'Updating… Last synced just now.';
 
   @override
   String messageListBannerUpdatingMinutesAgo(int minutes) {
@@ -1473,7 +1473,7 @@ class ZulipLocalizationsUk extends ZulipLocalizations {
       other: '$minutes minutes',
       one: '1 minute',
     );
-    return 'Updating… Showing messages saved on this device, last updated $_temp0 ago.';
+    return 'Updating… Last synced $_temp0 ago.';
   }
 
   @override
@@ -1484,7 +1484,7 @@ class ZulipLocalizationsUk extends ZulipLocalizations {
       other: '$hours hours',
       one: '1 hour',
     );
-    return 'Updating… Showing messages saved on this device, last updated $_temp0 ago.';
+    return 'Updating… Last synced $_temp0 ago.';
   }
 
   @override
@@ -1495,16 +1495,16 @@ class ZulipLocalizationsUk extends ZulipLocalizations {
       other: '$days days',
       one: '1 day',
     );
-    return 'Updating… Showing messages saved on this device, last updated $_temp0 ago.';
+    return 'Updating… Last synced $_temp0 ago.';
   }
 
   @override
   String get messageListBannerOfflineNoAge =>
-      'Offline. Showing messages saved on this device.';
+      'Offline. Showing saved messages.';
 
   @override
   String get messageListBannerOfflineJustNow =>
-      'Offline. Showing messages saved on this device, last updated just now.';
+      'Offline. Last synced just now.';
 
   @override
   String messageListBannerOfflineMinutesAgo(int minutes) {
@@ -1514,7 +1514,7 @@ class ZulipLocalizationsUk extends ZulipLocalizations {
       other: '$minutes minutes',
       one: '1 minute',
     );
-    return 'Offline. Showing messages saved on this device, last updated $_temp0 ago.';
+    return 'Offline. Last synced $_temp0 ago.';
   }
 
   @override
@@ -1525,7 +1525,7 @@ class ZulipLocalizationsUk extends ZulipLocalizations {
       other: '$hours hours',
       one: '1 hour',
     );
-    return 'Offline. Showing messages saved on this device, last updated $_temp0 ago.';
+    return 'Offline. Last synced $_temp0 ago.';
   }
 
   @override
@@ -1536,7 +1536,7 @@ class ZulipLocalizationsUk extends ZulipLocalizations {
       other: '$days days',
       one: '1 day',
     );
-    return 'Offline. Showing messages saved on this device, last updated $_temp0 ago.';
+    return 'Offline. Last synced $_temp0 ago.';
   }
 
   @override
@@ -1549,13 +1549,12 @@ class ZulipLocalizationsUk extends ZulipLocalizations {
 
   @override
   String get messageListAnchorFallbackOffline =>
-      'Newer messages, including the one you opened, aren’t available offline';
+      'That message isn’t available offline. Showing older messages.';
 
   @override
-  String get topicListBannerLabelShowingSavedTopics =>
-      'Topics with messages saved on this device';
+  String get topicListBannerLabelShowingSavedTopics => 'Showing saved topics';
 
   @override
   String get searchMessagesBannerLabelShowingSaved =>
-      'Results from messages saved on this device';
+      'Results from saved messages';
 }

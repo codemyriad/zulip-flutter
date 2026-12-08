@@ -345,7 +345,7 @@ void main() {
       await tester.pump(Duration.zero);
 
       check(find.byType(ZulipBanner)).findsOne();
-      check(find.text('Topics with messages saved on this device')).findsOne();
+      check(find.text('Showing saved topics')).findsOne();
       check(find.text('saved topic')).findsOne();
       check(findCantConnect).findsNothing();
 
@@ -394,7 +394,7 @@ void main() {
       await tester.pump(Duration.zero);
 
       check(find.byType(ZulipBanner)).findsOne();
-      check(find.text('Topics with messages saved on this device')).findsOne();
+      check(find.text('Showing saved topics')).findsOne();
       check(find.text('There are no topics here yet.')).findsOne();
       check(findCantConnect).findsNothing();
     });

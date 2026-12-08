@@ -1039,7 +1039,7 @@ void main() {
       await tester.pump();
       await tester.pump(Duration.zero);
       check(findCantConnect).findsNothing();
-      check(find.text('Results from messages saved on this device')).findsOne();
+      check(find.text('Results from saved messages')).findsOne();
       check(find.text('local hello match')).findsOne();
 
       // Recovery replaces saved matches and hides the banner.
@@ -1048,7 +1048,7 @@ void main() {
       ]);
       await retryFetch(tester);
       await tester.pump();
-      check(find.text('Results from messages saved on this device')).findsNothing();
+      check(find.text('Results from saved messages')).findsNothing();
       check(find.text('local hello match')).findsNothing();
       check(find.text('server hello result')).findsOne();
     });
@@ -1072,13 +1072,13 @@ void main() {
       await tester.pump();
       await tester.pump(Duration.zero);
       check(findCantConnect).findsNothing();
-      check(find.text('Results from messages saved on this device')).findsOne();
+      check(find.text('Results from saved messages')).findsOne();
       check(find.text('No search results.')).findsOne();
 
       prepareFreshFetch([]);
       await retryFetch(tester);
       await tester.pump();
-      check(find.text('Results from messages saved on this device')).findsNothing();
+      check(find.text('Results from saved messages')).findsNothing();
     });
 
     testWidgets('event queue expired during backoff: old view disposed, no request on old store', (tester) async {
@@ -2243,13 +2243,11 @@ void main() {
 
         check(find.text('first offline unread')).findsOne();
         check(find.text('second offline unread')).findsOne();
-        // Both onscreen messages were marked read locally on initial layout without scrolling!
         check(store.unreads.countInNarrow(narrow)).equals(0);
         check(store.messages[m1.id]!.flags).contains(MessageFlag.read);
         check(store.messages[m2.id]!.flags).contains(MessageFlag.read);
 
-        // Unmount the page to cancel any fetchInitial retry timer, then reconnect
-        // and verify queued read flags flush to the server!
+        // Unmount to cancel the initial fetch retry.
         await tester.pumpWidget(const SizedBox.shrink());
         connection.clearPreparedResponses();
         connection.takeRequests();
@@ -2308,7 +2306,6 @@ void main() {
         check(find.text('initial read message')).findsOne();
         connection.takeRequests();
 
-        // Push another route on top of the MessageListPage so it is no longer isCurrent!
         final navContext = tester.element(find.byType(MessageListPage));
         unawaited(Navigator.of(navContext).push<void>(MaterialPageRoute(
           builder: (_) => const Scaffold(body: Text('Foreground route')),
@@ -2328,7 +2325,6 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(seconds: 1));
 
-        // The covered MessageListPage MUST NOT have marked m2Unread as read!
         check(store.unreads.isUnread(m2Unread.id)).equals(true);
         check(store.messages[m2Unread.id]!.flags).not((it) => it.contains(MessageFlag.read));
         check(connection.takeRequests().where((r) => r.url.path == '/api/v1/messages/flags')).isEmpty();
@@ -3833,7 +3829,7 @@ void main() {
       check(find.byType(InitialLoadingIndicator)).findsNothing();
       check(find.text('cached stream msg')).findsOne();
       check(find.text('cached dm msg')).findsOne();
-      check(find.textContaining('Offline. Showing messages saved on this device')).findsOne();
+      check(find.text('Offline. Showing saved messages.')).findsOne();
 
       // Drain backoff cleanly before unmount.
       connection.prepare(json: eg.newestGetMessagesResult(
